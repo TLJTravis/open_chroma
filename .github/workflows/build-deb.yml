@@ -1,4 +1,4 @@
-name: Build and Release DEB
+name: Build OpenChroma Executable
 
 on:
   push:
@@ -6,55 +6,34 @@ on:
       - 'v*'
 
 jobs:
-  build-deb:
+  build-linux:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build Debian Package
+      - name: Install system dependencies & Python packages
         run: |
-          # Create staging directory structure
-          PKG_DIR="openchroma_${{ github.ref_name }}_all"
-          mkdir -p "$PKG_DIR/DEBIAN"
-          mkdir -p "$PKG_DIR/usr/bin"
-          mkdir -p "$PKG_DIR/usr/share/openchroma/assets"
-          mkdir -p "$PKG_DIR/usr/share/applications"
-          mkdir -p "$PKG_DIR/usr/share/icons/hicolor/scalable/apps"
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3-full \
+            python3-pip \
+            python3-pyqt6 \
+            python3-evdev \
+            python3-xlib \
+            python3-dbus \
+            libdbus-1-dev \
+            pkg-config \
+            build-essential
 
-          # Copy control file
-          cp debian/control "$PKG_DIR/DEBIAN/control"
-          
-          # Strip 'v' from version for dpkg if needed (or keep it clean)
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"
-          sed -i "s/Version: .*/Version: $VERSION/" "$PKG_DIR/DEBIAN/control"
+      - name: Build Standalone Executable
+        run: |
+          pip install pyinstaller openrgb-python --break-system-packages
+          pyinstaller --name openchroma --onefile --windowed --add-data "assets:assets" --add-data "scripts:scripts" openchroma
 
-          # Copy application files
-          cp openchroma "$PKG_DIR/usr/share/openchroma/"
-          cp razer_backend.py "$PKG_DIR/usr/share/openchroma/"
-          cp assets/OpenChroma.png "$PKG_DIR/usr/share/openchroma/assets/"
-          cp openchroma.desktop "$PKG_DIR/usr/share/applications/"
-          cp assets/OpenChroma.png "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/OpenChroma.png"
-
-          # Create wrapper script in /usr/bin
-          cat << 'EOF' > "$PKG_DIR/usr/bin/openchroma"
-          #!/bin/bash
-          exec python3 /usr/share/openchroma/openchroma "$@"
-          EOF
-          chmod +x "$PKG_DIR/usr/bin/openchroma"
-          chmod +x "$PKG_DIR/usr/share/openchroma/openchroma"
-
-          # Build the .deb package
-          dpkg-deb --build "$PKG_DIR"
-          mv "${PKG_DIR}.deb" openchroma_${VERSION}_all.deb
-
-      - name: Upload Release Asset
+      - name: Create Release and Upload Binary
         uses: softprops/action-gh-release@v1
         with:
-          files: openchroma_*.deb
+          files: dist/openchroma
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

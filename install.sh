@@ -64,12 +64,12 @@ INSTALL_DIR="$HOME/.local/bin"
 DESKTOP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 
-mkdir -p "$SHARE_DIR/assets"
+mkdir -p "$SHARE_DIR/assets" "$SHARE_DIR/scripts"
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$DESKTOP_DIR"
 mkdir -p "$ICON_DIR"
 
-# 5. Copy extensionless application executable, backend, and assets
+# 5. Copy extensionless application executable, backend, assets, and scripts
 if [ -f "openchroma" ]; then
     cp "openchroma" "$SHARE_DIR/openchroma"
     chmod +x "$SHARE_DIR/openchroma"
@@ -87,6 +87,11 @@ fi
 
 if [ -d "assets" ]; then
     cp -r assets/* "$SHARE_DIR/assets/" 2>/dev/null || true
+fi
+
+if [ -d "scripts" ]; then
+    cp -r scripts/* "$SHARE_DIR/scripts/" 2>/dev/null || true
+    chmod +x "$SHARE_DIR/scripts/"*.sh 2>/dev/null || true
 fi
 
 # 6. Create a symlink in PATH so users can type 'openchroma' anywhere

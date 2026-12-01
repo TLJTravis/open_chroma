@@ -1,9 +1,10 @@
-"""Thin wrapper over OpenRazer + automated OpenRGB client for 3-zone mouse lighting."""
+"""Thin wrapper over OpenRazer + automated OpenRGB client for multi-device Razer lighting."""
+from dataclasses import dataclass
 import logging
 import socket
 import subprocess
 import time
-from typing import Optional
+from typing import Iterable, Optional
 
 try:
     from openrgb import OpenRGBClient
@@ -31,6 +32,78 @@ DEFAULT_LOGO_RGB = (0, 255, 0)
 DEFAULT_KEYPAD_RGB = (255, 255, 0)
 
 
+@dataclass(frozen=True)
+class MatchRule:
+    family: str
+    variants: tuple[str, ...] = ()
+
+
+MOUSE_MATCH_RULES: tuple[MatchRule, ...] = (
+    MatchRule(family="naga", variants=("trinity", "pro", "v2", "x")),
+    MatchRule(family="deathadder", variants=("v3", "v2", "essential")),
+    MatchRule(family="viper", variants=("v3", "v2", "mini", "ultimate")),
+    MatchRule(family="basilisk", variants=("v3", "v2", "x")),
+)
+
+
+def _normalize_name(device: object) -> str:
+    raw_name = getattr(device, "name", None)
+    return raw_name.strip().lower() if isinstance(raw_name, str) else ""
+
+
+def match_razer_mouse(
+    devices: Iterable[object],
+    rules: Iterable[MatchRule] = MOUSE_MATCH_RULES,
+) -> Optional[object]:
+    """
+    Match a Razer mouse using a tiered hierarchy:
+      1. Vendor: 'razer' in device name
+      2. Family: mouse family keyword (e.g., 'naga')
+      3. Variant: optional specific model variant (e.g., 'trinity')
+    """
+    best_score = -1
+    best_device: Optional[object] = None
+
+    for device in devices:
+        name = _normalize_name(device)
+        if not name or "razer" not in name:
+            continue
+
+        for rule_index, rule in enumerate(rules):
+            family = rule.family.lower()
+            if family not in name:
+                continue
+
+            score = 100 + (len(rules) - rule_index) * 10
+
+            for variant_index, variant in enumerate(rule.variants):
+                if variant.lower() in name:
+                    score += 50 + (len(rule.variants) - variant_index)
+                    break
+
+            if score > best_score:
+                best_score = score
+                best_device = device
+
+    return best_device
+
+
+def resolve_openrgb_mouse(client: object) -> Optional[object]:
+    devices = getattr(client, "devices", None) or []
+    return match_razer_mouse(devices)
+
+
+def resolve_openrgb_mousemat(client: object) -> Optional[object]:
+    devices = getattr(client, "devices", None) or []
+    for device in devices:
+        name = _normalize_name(device)
+        if "razer" in name and any(
+            kw in name for kw in ("firefly", "goliathus", "strider", "mousemat", "mousepad")
+        ):
+            return device
+    return None
+
+
 def _port_open(host: str = OPENRGB_HOST, port: int = OPENRGB_PORT, timeout: float = 0.25) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -52,20 +125,28 @@ def _connect_rgb_client(host: str = OPENRGB_HOST, port: int = OPENRGB_PORT, name
 
 
 class RazerBackend:
-    """Finds keyboard/mouse devices and automates lighting without manual daemon steps."""
+    """Finds keyboard/mouse/mousemat devices and automates lighting."""
 
     def __init__(self, auto_start_rgb: bool = True):
         self.version = __version__
         self.auto_start_rgb = auto_start_rgb
         self.error: Optional[str] = None
-        self.devices = {"keyboard": None, "mouse": None}
+        self.devices = {"keyboard": None, "mouse": None, "mousemat": None}
         self.software_dim = {"mouse"}
-        self._color = {"keyboard": (0, 255, 0), "mouse": (0, 255, 0)}
+        self._color = {
+            "keyboard": (0, 255, 0),
+            "mouse": (0, 255, 0),
+            "mousemat": (0, 255, 102),
+        }
         self._mouse_zones: Optional[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = None
-        self._level = {"keyboard": 100, "mouse": 100}
+        self._level = {"keyboard": 100, "mouse": 100, "mousemat": 100}
         self._rgb_client: Optional[OpenRGBClient] = None
         self._rgb_proc: Optional[subprocess.Popen] = None
         self._connect()
+
+    @staticmethod
+    def _resolve_kind(kind: str) -> str:
+        return "mousemat" if kind == "mousepad" else kind
 
     def _connect(self):
         if DeviceManager is None:
@@ -82,6 +163,10 @@ class RazerBackend:
                     k in dev_name for k in ["ornata", "blackwidow", "huntsman", "deathstalker", "keyboard"]
                 ):
                     kind = "keyboard"
+                elif "mousemat" in dev_type or any(
+                    p in dev_name for p in ["firefly", "goliathus", "strider", "mousemat", "mousepad"]
+                ):
+                    kind = "mousemat"
                 elif "mouse" in dev_type or any(
                     m in dev_name for m in ["naga", "deathadder", "basilisk", "viper", "mouse"]
                 ):
@@ -183,19 +268,103 @@ class RazerBackend:
                 logger.debug("OpenRGB mouse fallback mode set ignored: %s", err)
 
     def name(self, kind: str) -> str:
-        dev = self.devices.get(kind)
-        return dev.name if dev else f"No {kind} found"
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        return dev.name if dev else f"No {resolved} found"
 
     def is_mmo_mouse(self) -> bool:
         dev = self.devices["mouse"]
         return bool(dev and "naga" in dev.name.lower())
 
-    def has(self, kind: str, capability: str) -> bool:
-        dev = self.devices.get(kind)
+    def has(self, kind: str, capability: Optional[str] = None) -> bool:
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if capability is None:
+            if dev is not None:
+                return True
+            if resolved == "mousemat":
+                client = self._ensure_rgb_client()
+                return bool(client and resolve_openrgb_mousemat(client) is not None)
+            return False
         try:
             return bool(dev and dev.has(capability))
         except Exception:
             return False
+
+    def set_matrix_effect_custom(self, kind: str) -> bool:
+        """Switches an OpenRazer matrix device into custom addressable mode."""
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not dev:
+            return False
+        try:
+            if hasattr(dev, "fx") and hasattr(dev.fx, "advanced"):
+                dev.fx.advanced.draw()
+                return True
+        except Exception as e:
+            logger.debug("set_matrix_effect_custom(%s) handled: %s", resolved, e)
+        return False
+
+    def set_matrix_custom_frame(self, kind: str, matrix_rows) -> bool:
+        """Flushes a 2D (rows x cols) RGB tuple grid to an OpenRazer matrix device."""
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not dev or not hasattr(dev, "fx") or not hasattr(dev.fx, "advanced"):
+            return False
+        try:
+            adv = dev.fx.advanced
+            max_rows = getattr(adv, "rows", len(matrix_rows))
+            max_cols = getattr(adv, "cols", 0)
+            for r_idx, row in enumerate(matrix_rows[:max_rows]):
+                limit = max_cols if max_cols else len(row)
+                for c_idx, color in enumerate(row[:limit]):
+                    adv.matrix[r_idx, c_idx] = (
+                        int(color[0]),
+                        int(color[1]),
+                        int(color[2]),
+                    )
+            adv.draw()
+            return True
+        except Exception as e:
+            logger.warning("set_matrix_custom_frame(%s) failed: %s", resolved, e)
+            return False
+
+    def set_mousemat_leds(self, leds: list[tuple[int, int, int]]) -> bool:
+        """Pushes a 19-LED edge array to the Razer Firefly V2 (OpenRazer 1x19 matrix or OpenRGB fallback)."""
+        if not leds:
+            return False
+
+        dev = self.devices.get("mousemat")
+        if dev is not None and hasattr(dev, "fx") and hasattr(dev.fx, "advanced"):
+            try:
+                adv = dev.fx.advanced
+                cols = getattr(adv, "cols", len(leds))
+                for idx in range(min(cols, len(leds))):
+                    r, g, b = leds[idx]
+                    adv.matrix[0, idx] = (int(r), int(g), int(b))
+                adv.draw()
+                return True
+            except Exception as e:
+                logger.warning("OpenRazer mousemat matrix flush failed: %s", e)
+
+        client = self._ensure_rgb_client()
+        if client is not None and RGBColor is not None:
+            try:
+                pad = resolve_openrgb_mousemat(client)
+                if pad is not None:
+                    self._select_rgb_mouse_mode(pad)
+                    led_count = len(getattr(pad, "leds", []) or [])
+                    if led_count > 0:
+                        mapped = [
+                            RGBColor(*leds[i % len(leds)]) for i in range(led_count)
+                        ]
+                        pad.set_colors(mapped)
+                        self._commit_rgb_device(pad)
+                        return True
+            except Exception as e:
+                logger.warning("OpenRGB mousemat fallback failed: %s", e)
+
+        return False
 
     def paint_mouse_zones(
         self,
@@ -228,20 +397,14 @@ class RazerBackend:
             except Exception:
                 pass
 
-            mice = [
-                d for d in client.devices
-                if "naga trinity" in d.name.lower()
-                or "naga" in d.name.lower()
-                or "mouse" in d.name.lower()
-            ]
-            if not mice:
+            mouse = resolve_openrgb_mouse(client)
+            if mouse is None:
                 logger.warning(
                     "OpenRGB connected, but no mouse matched in devices: %s",
                     [getattr(d, "name", "") for d in client.devices],
                 )
                 return False
 
-            mouse = mice[0]
             try:
                 self._select_rgb_mouse_mode(mouse)
             except Exception as mode_err:
@@ -283,52 +446,55 @@ class RazerBackend:
             return False
 
     def set_static(self, kind: str, r: int, g: int, b: int) -> bool:
-        dev = self.devices.get(kind)
-        if not dev or not self.has(kind, "lighting_static"):
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not dev or not self.has(resolved, "lighting_static"):
             return False
-        self._color[kind] = (r, g, b)
-        if kind == "mouse":
+        self._color[resolved] = (r, g, b)
+        if resolved == "mouse":
             self._mouse_zones = None
             r, g, b = self._scale_mouse_rgb((r, g, b))
         try:
             dev.fx.static(r, g, b)
-            if self.has(kind, "lighting_logo_static"):
+            if self.has(resolved, "lighting_logo_static"):
                 dev.fx.misc.logo.static(r, g, b)
-            if self.has(kind, "lighting_scroll_static"):
+            if self.has(resolved, "lighting_scroll_static"):
                 dev.fx.misc.scroll_wheel.static(r, g, b)
             return True
         except Exception as e:
-            logger.warning("set_static(%s) failed: %s", kind, e)
+            logger.warning("set_static(%s) failed: %s", resolved, e)
             return False
 
     def set_breathing(self, kind: str, r: int, g: int, b: int) -> bool:
-        dev = self.devices.get(kind)
-        if not dev or not self.has(kind, "lighting_breath_single"):
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not dev or not self.has(resolved, "lighting_breath_single"):
             return False
-        if kind == "mouse":
+        if resolved == "mouse":
             self._mouse_zones = None
         try:
             dev.fx.breath_single(r, g, b)
             return True
         except Exception as e:
-            logger.warning("set_breathing(%s) failed: %s", kind, e)
+            logger.warning("set_breathing(%s) failed: %s", resolved, e)
             return False
 
     def set_brightness(self, kind: str, percent: int) -> bool:
-        dev = self.devices.get(kind)
-        if not dev or not self.has(kind, "brightness"):
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not dev or not self.has(resolved, "brightness"):
             return False
         level = max(0, min(100, int(percent)))
-        self._level[kind] = level
+        self._level[resolved] = level
         try:
-            if kind in self.software_dim:
+            if resolved in self.software_dim:
                 if self._mouse_zones is not None:
                     return self.set_mouse_zones(*self._mouse_zones)
-                return self.set_static(kind, *self._color[kind])
+                return self.set_static(resolved, *self._color[resolved])
             dev.brightness = level
             return True
         except Exception as e:
-            logger.warning("set_brightness(%s) failed: %s", kind, e)
+            logger.warning("set_brightness(%s) failed: %s", resolved, e)
             return False
 
     def set_dpi(self, dpi: int) -> bool:

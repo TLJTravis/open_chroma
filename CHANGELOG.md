@@ -10,8 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- SHA-256 checksum verification during installation[cite: 5].
-- Clean process signal handling (`SIGINT`/`SIGTERM`)[cite: 5].
+- SHA-256 checksum verification during installation.
+- Clean process signal handling (`SIGINT`/`SIGTERM`).
+---
+
+## [1.1.5] - Razer Firefly V2 Mouse Pad Module & Animations - 2026-12-01
+
+### Added
+- **Razer Firefly V2 Mouse Pad Support:** Added a dedicated **Mouse Pad** subtab under Lighting with full 19-LED matrix rendering, per-profile state persistence, and preview/configuration fallback mode when hardware is disconnected.
+- **Custom Mouse Pad Animations:** Implemented **Chase**, **Bounce** (dual-color clockwise/counter-clockwise), **Cardinal Bloom** (quadrant expansion), and **Static (Custom Color)** modes.
+- **Calibrated Animation Speed & Tail Controls:** Added real-time sliders for animation speed (`1–30 RPM`, `Bounces/min`, or `Cycles/min` depending on the active effect), active chaser count (`1–6`), and tail fade (`0–100%`).
+- **Pre-Login Lighting Configuration:** Integrated LightDM pre-login color swatch, hex selector, and toggle controls directly into the Lighting tab header.
+
+### Changed
+- **Hardware Driver Binding (`ensure_device_drivers`):** Extended automatic kernel HID driver binding to recognize Razer mouse pads (`firefly`, `mousemat`, `mousepad`, `goliathus`, `strider`) and bind them to `razeraccessory`.
+- **Kernel udev `hwdb` Remapping:** Migrated Naga Trinity side-plate key remapping to `HwdbRemapper` (`/usr/local/bin/openchroma-apply-hwdb`) for native Wayland/X11 compatibility without exclusive `evdev` grabs.
 ---
 
 ## [1.1.0] - Universal X11 & Dual-Backend Linux Architecture - 2026-11-22
