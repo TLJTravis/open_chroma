@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.1.5
+# Version: 1.1.6
 # Author: TLJTravis
 # Description: Per-profile key remapping (via kernel udev hwdb), automated window
 #              switching, and Chroma lighting. Supports Wayland & X11 across
@@ -103,7 +103,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.1.5"
+__version__ = "1.1.6"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -1736,48 +1736,6 @@ class NagaSynapseApp(QWidget):
             "dpi": 1800,
             "aliases": ["default"],
         },
-        "ffxiv": {
-            "bindings": {"1": "Ctrl+1"},
-            "dpi": 3600,
-            "aliases": [
-                "ffxivgame.x64",
-                "ffxiv.exe",
-                "ffxiv",
-                "final fantasy xiv",
-                "final fantasy 14",
-            ],
-        },
-        "PSO2 NGS": {
-            "bindings": {
-                "1": "X",
-                "2": "Shift",
-                "3": "Middle Click",
-                "4": "4",
-                "5": "5",
-                "6": "6",
-                "7": "7",
-                "8": "8",
-                "9": "9",
-                "10": "0",
-                "11": "-",
-                "12": "=",
-            },
-            "dpi": 4800,
-            "aliases": [
-                "pso2.exe",
-                "pso2_bin/pso2.exe",
-                "phantasy star online 2 new genesis",
-                "new genesis",
-            ],
-        },
-        "ArcheAge Chronicles": {
-            "bindings": {},
-            "dpi": 1800,
-            "aliases": [
-                "archeage chronicles",
-                "steam_app_3218230",
-            ],
-        },
     }
     if os.path.exists(PROFILE_FILE):
       try:
@@ -1787,33 +1745,9 @@ class NagaSynapseApp(QWidget):
             if isinstance(v, dict):
               if "bindings" not in v:
                 data[k] = {"bindings": v, "dpi": 1800}
-
               if "aliases" not in data[k]:
                 base = k.lower().replace(" ", "")
-                if "pso2" in base:
-                  data[k]["aliases"] = [
-                      "pso2.exe",
-                      "pso2_bin/pso2.exe",
-                      "phantasy star online 2 new genesis",
-                      "new genesis",
-                  ]
-                elif "ffxiv" in base or "finalfantasy" in base:
-                  data[k]["aliases"] = [
-                      "ffxivgame.x64",
-                      "ffxiv.exe",
-                      "ffxiv",
-                      "final fantasy xiv",
-                      "final fantasy 14",
-                      "final fantasy",
-                      "xiv",
-                  ]
-                elif "archeage" in base:
-                  data[k]["aliases"] = [
-                      "archeage chronicles",
-                      "steam_app_3218230",
-                  ]
-                else:
-                  data[k]["aliases"] = [base + ".exe", base, k.lower()]
+                data[k]["aliases"] = [base + ".exe", base, k.lower()]
           return data
       except Exception as e:
         logger.error(f"Failed to load profiles from disk: {e}")
@@ -1899,14 +1833,16 @@ class NagaSynapseApp(QWidget):
     ):
       if "matrix" not in self.profiles[curr_prof]:
         self.profiles[curr_prof]["matrix"] = {}
-        serialized_states = {}
-        for tgt, st in self.device_states.items():
-            serialized_states[tgt] = {
-                k: (v.name() if isinstance(v, QColor) else v)
-                for k, v in st.items()
-                if not k.startswith("_")
-            }
-        self.profiles[curr_prof]["lighting_states"] = serialized_states
+
+      serialized_states = {}
+      for tgt, st in self.device_states.items():
+        serialized_states[tgt] = {
+            k: (v.name() if isinstance(v, QColor) else v)
+            for k, v in st.items()
+            if not k.startswith("_")
+        }
+      self.profiles[curr_prof]["lighting_states"] = serialized_states
+
       if hasattr(self, "active_paint_widget") and hasattr(
           self.active_paint_widget, "color_buffer"
       ):
@@ -1915,38 +1851,15 @@ class NagaSynapseApp(QWidget):
         )
 
     for profile_name, profile_data in self.profiles.items():
-      if isinstance(profile_data, dict):
+      if isinstance(profile_data, dict) and "aliases" not in profile_data:
         base = profile_name.lower().replace(" ", "")
-        if "pso2" in base:
-          profile_data["aliases"] = [
-              "pso2.exe",
-              "pso2_bin/pso2.exe",
-              "phantasy star online 2 new genesis",
-              "new genesis",
-          ]
-        elif "ffxiv" in base or "finalfantasy" in base:
-          profile_data["aliases"] = [
-              "ffxivgame.x64",
-              "ffxiv.exe",
-              "ffxiv",
-              "final fantasy xiv",
-              "final fantasy 14",
-          ]
-        elif "archeage" in base:
-          profile_data["aliases"] = [
-              "archeage chronicles",
-              "steam_app_3218230",
-          ]
-        elif "aliases" not in profile_data:
-          profile_data["aliases"] = [base + ".exe", base, profile_name.lower()]
+        profile_data["aliases"] = [base + ".exe", base, profile_name.lower()]
 
     os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
     with open(PROFILE_FILE, "w") as f:
       json.dump(self.profiles, f, indent=4)
-    # --- START: Startup / Login Screen Color ---
-    self.sync_boot_lighting_system()
+
     self._refresh_login_rgb_button()
-    # --- END: Startup / Login Screen Color ---
     self.update_button_visuals()
     self.update_tray_profile_menu()
     self.hwdb_remapper.apply_bindings(self.get_active_bindings())

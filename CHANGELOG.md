@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.1.6] - Save Workflow & JSON Profile Cleanup - 2026-12-01
+
+### Fixed
+- **Decoupled Pre-Login `pkexec` Prompt from Standard Saves:** Removed `sync_boot_lighting_system()` from `save_to_disk()` so clicking **SAVE & APPLY** on regular lighting, DPI, or button profiles no longer prompts for a superuser password unless pre-login lighting controls are modified directly.
+- **Profile Lighting State Persistence:** Fixed `save_to_disk()` so `lighting_states` always updates on save even when a profile already contains saved `matrix` data.
+
+### Changed
+- **Dynamic JSON-Driven Game Profiles & Aliases:** Removed hardcoded game blueprints and alias overwrites from `load_profiles()` and `save_to_disk()`, allowing `~/.config/naga_profiles.json` to act as the single source of truth for custom profiles and learned window aliases.
+---
+
 ## [1.1.5] - Razer Firefly V2 Mouse Pad Module & Animations - 2026-12-01
 
 ### Added
