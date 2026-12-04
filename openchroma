@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.1.7
+# Version: 1.2.0
 # Author: TLJTravis
 # Description: Per-profile key remapping (via kernel udev hwdb), automated window
 #              switching, and Chroma lighting. Supports Wayland & X11 across
@@ -33,6 +33,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -103,7 +104,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.1.7"
+__version__ = "1.2.0"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -113,6 +114,7 @@ logger = logging.getLogger("OpenChroma-Universal")
 PROFILE_FILE = os.path.expanduser("~/.config/naga_profiles.json")
 RAZER_VENDOR_ID = 0x1532
 GAME_RGB_STOP_DELAY_SEC = 9.0
+CHASER_COUNTS = (1, 2, 4, 6, 8)
 
 # --- START: Startup / Login Screen Color ---
 BOOT_RGB_HELPER = "/usr/local/bin/openchroma-apply-boot-rgb"
@@ -472,15 +474,19 @@ def should_ignore_window(window_title, process_name=""):
 def get_asset_path(filename):
   base, ext = os.path.splitext(filename)
   extensions = list(dict.fromkeys((ext, ".png", ".jpg", ".jpeg", ".webp")))
+  meipass_assets = (
+      os.path.join(sys._MEIPASS, "assets") if hasattr(sys, "_MEIPASS") else ""
+  )
   local_assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
   for ext_candidate in extensions:
     candidate_name = base + ext_candidate
     for p in (
+        os.path.join(meipass_assets, candidate_name) if meipass_assets else "",
         os.path.join(local_assets, candidate_name),
         os.path.join("/usr/share/openchroma/assets", candidate_name),
     ):
-      if os.path.exists(p):
+      if p and os.path.exists(p):
         return p
   return os.path.join(local_assets, filename)
 
@@ -1662,6 +1668,7 @@ class NagaSynapseApp(QWidget):
             "speed": 15,
             "chasers": 2,
             "tail_fade": 60,
+            "chase_clockwise": False,
             "phase": 0,
             "bloom_radius": 0,
             "bloom_dir": 1,
@@ -1729,6 +1736,37 @@ class NagaSynapseApp(QWidget):
   # [07.2] Profile Persistence, Selection & Import/Export
   # ----------------------------------------------------------------------------
 
+  def _is_valid_profile_json(self, path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+      return False
+    try:
+      with open(path, "r") as f:
+        data = json.load(f)
+      return isinstance(data, dict) and len(data) > 0
+    except Exception:
+      return False
+
+  def _rotate_profile_backups(self):
+    # Only rotate if the current live file parses cleanly as non-empty JSON
+    if not self._is_valid_profile_json(PROFILE_FILE):
+      return
+    for slot in (3, 2):
+      src = f"{PROFILE_FILE}.bak.{slot - 1}"
+      dst = f"{PROFILE_FILE}.bak.{slot}"
+      if os.path.exists(src):
+        os.replace(src, dst)
+    shutil.copy2(PROFILE_FILE, f"{PROFILE_FILE}.bak.1")
+
+  def _normalize_loaded_profiles(self, data):
+    for k, v in data.items():
+      if isinstance(v, dict):
+        if "bindings" not in v:
+          data[k] = {"bindings": v, "dpi": 1800}
+        if "aliases" not in v:
+          base = k.lower().replace(" ", "")
+          data[k]["aliases"] = [base + ".exe", base, k.lower()]
+    return data
+
   def load_profiles(self):
     default_blueprints = {
         "Default Profile": {
@@ -1737,20 +1775,32 @@ class NagaSynapseApp(QWidget):
             "aliases": ["default"],
         },
     }
-    if os.path.exists(PROFILE_FILE):
+    candidates = [
+        PROFILE_FILE,
+        f"{PROFILE_FILE}.bak.1",
+        f"{PROFILE_FILE}.bak.2",
+        f"{PROFILE_FILE}.bak.3",
+    ]
+    for path in candidates:
+      if not os.path.exists(path):
+        continue
       try:
-        with open(PROFILE_FILE, "r") as f:
+        with open(path, "r") as f:
           data = json.load(f)
-          for k, v in data.items():
-            if isinstance(v, dict):
-              if "bindings" not in v:
-                data[k] = {"bindings": v, "dpi": 1800}
-              if "aliases" not in data[k]:
-                base = k.lower().replace(" ", "")
-                data[k]["aliases"] = [base + ".exe", base, k.lower()]
-          return data
+        if isinstance(data, dict) and data:
+          normalized = self._normalize_loaded_profiles(data)
+          if path != PROFILE_FILE:
+            logger.warning(
+                "Primary profile file corrupt; auto-recovered from %s", path
+            )
+            os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
+            tmp_file = PROFILE_FILE + ".tmp"
+            with open(tmp_file, "w") as out:
+              json.dump(normalized, out, indent=4, default=str)
+            os.replace(tmp_file, PROFILE_FILE)
+          return normalized
       except Exception as e:
-        logger.error(f"Failed to load profiles from disk: {e}")
+        logger.error(f"Failed to load profiles from {path}: {e}")
     return default_blueprints
 
   def get_profile_names(self):
@@ -1819,8 +1869,12 @@ class NagaSynapseApp(QWidget):
   def save_profiles_to_disk_silent(self):
     try:
       os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-      with open(PROFILE_FILE, "w") as f:
-        json.dump(self.profiles, f, indent=4)
+      payload = json.dumps(self.profiles, indent=4, default=str)
+      tmp_file = PROFILE_FILE + ".tmp"
+      with open(tmp_file, "w") as f:
+        f.write(payload)
+      self._rotate_profile_backups()
+      os.replace(tmp_file, PROFILE_FILE)
     except Exception as e:
       logger.error(f"Failed to save profiles quietly: {e}")
 
@@ -1870,6 +1924,7 @@ class NagaSynapseApp(QWidget):
     tmp_file = PROFILE_FILE + ".tmp"
     with open(tmp_file, "w") as f:
       f.write(payload)
+    self._rotate_profile_backups()
     os.replace(tmp_file, PROFILE_FILE)
 
     self._refresh_login_rgb_button()
@@ -1885,6 +1940,15 @@ class NagaSynapseApp(QWidget):
     QMessageBox.information(
         self, "Success", "Layout profiles and DPI settings successfully updated."
     )
+
+  def _normalize_chaser_count(self, value) -> int:
+    try:
+      num = int(value)
+    except (TypeError, ValueError):
+      num = 2
+    if num in CHASER_COUNTS:
+      return num
+    return min(CHASER_COUNTS, key=lambda c: abs(c - num))
 
   def change_profile(self, index):
     profile_name = self.get_active_profile_name()
@@ -1942,6 +2006,7 @@ class NagaSynapseApp(QWidget):
               "speed": 15,
               "chasers": 2,
               "tail_fade": 60,
+              "chase_clockwise": False,
               "phase": 0,
               "bloom_radius": 0,
               "bloom_dir": 1,
@@ -1958,6 +2023,8 @@ class NagaSynapseApp(QWidget):
           for key, val in state.items():
             if key in ("color", "color2", "color3") and isinstance(val, str):
               merged_state[key] = QColor(val)
+            elif key == "chasers":
+              merged_state[key] = self._normalize_chaser_count(val)
             else:
               merged_state[key] = val
           self.device_states.setdefault(target, {}).update(merged_state)
@@ -2199,7 +2266,7 @@ class NagaSynapseApp(QWidget):
       try:
         self.save_current_binding()
         with open(file_path, "w") as f:
-          json.dump(self.profiles, f, indent=4)
+          json.dump(self.profiles, f, indent=4, default=str)
         QMessageBox.information(
             self, "Success", f"Profiles successfully exported to:\n{file_path}"
         )
@@ -2215,7 +2282,7 @@ class NagaSynapseApp(QWidget):
         with open(file_path, "r") as f:
           imported_data = json.load(f)
         if isinstance(imported_data, dict) and imported_data:
-          self.profiles = imported_data
+          self.profiles = self._normalize_loaded_profiles(imported_data)
           for combo in self.profile_dropdowns:
             combo.blockSignals(True)
             combo.clear()
@@ -2499,6 +2566,19 @@ class NagaSynapseApp(QWidget):
     self.mouse_lbl.setStyleSheet("color: #00ff00; font-size: 12px;")
     info_layout.addWidget(self.mouse_lbl)
 
+    separator2 = QLabel("  |  ")
+    separator2.setStyleSheet("color: #888888; font-size: 12px;")
+    info_layout.addWidget(separator2)
+
+    self.mousemat_icon_lbl = QLabel()
+    self.mousemat_icon_lbl.setFixedSize(50, 30)
+    self.mousemat_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    info_layout.addWidget(self.mousemat_icon_lbl)
+
+    self.mousemat_lbl = QLabel("<b>MouseMat:</b> Scanning...")
+    self.mousemat_lbl.setStyleSheet("color: #00ff00; font-size: 12px;")
+    info_layout.addWidget(self.mousemat_lbl)
+
     info_layout.addStretch()
     main_layout.addWidget(self.device_info_card)
 
@@ -2735,6 +2815,22 @@ class NagaSynapseApp(QWidget):
     if mouse_image_path and os.path.exists(mouse_image_path):
       self.mouse_icon_lbl.setPixmap(
           QPixmap(mouse_image_path).scaled(
+              50,
+              30,
+              Qt.AspectRatioMode.KeepAspectRatio,
+              Qt.TransformationMode.SmoothTransformation,
+          )
+      )
+
+    mousemat_name = self.razer.name("mousemat")
+    self.mousemat_lbl.setText(f"<b>MouseMat:</b> {html.escape(mousemat_name)}")
+
+    mousemat_image_path = get_cached_device_image(
+        mousemat_name, None, fallback="mousemat_default"
+    )
+    if mousemat_image_path and os.path.exists(mousemat_image_path):
+      self.mousemat_icon_lbl.setPixmap(
+          QPixmap(mousemat_image_path).scaled(
               50,
               30,
               Qt.AspectRatioMode.KeepAspectRatio,
@@ -3743,8 +3839,32 @@ X-GNOME-Autostart-enabled=true
         self.wave_direction_container, 0, 1, Qt.AlignmentFlag.AlignTop
     )
 
+    self.chase_direction_container = QWidget()
+    chase_dir_layout = QVBoxLayout(self.chase_direction_container)
+    chase_dir_layout.setContentsMargins(0, 0, 0, 0)
+    chase_dir_layout.setSpacing(4)
+    chase_dir_layout.addWidget(
+        QLabel("<b style='color: #00ff00;'>Direction:</b>")
+    )
+
+    self.btn_chase_ccw = QPushButton("↺ Anticlockwise")
+    self.btn_chase_cw = QPushButton("↻ Clockwise")
+    for b in (self.btn_chase_ccw, self.btn_chase_cw):
+      b.setCheckable(True)
+      b.setFixedHeight(22)
+      b.setFixedWidth(125)
+
+    self.btn_chase_ccw.clicked.connect(lambda: self.set_chase_direction(False))
+    self.btn_chase_cw.clicked.connect(lambda: self.set_chase_direction(True))
+    chase_dir_layout.addWidget(self.btn_chase_ccw)
+    chase_dir_layout.addWidget(self.btn_chase_cw)
+    cd_grid.addWidget(
+        self.chase_direction_container, 0, 1, Qt.AlignmentFlag.AlignTop
+    )
+
     self.color_blocks_container.hide()
     self.wave_direction_container.hide()
+    self.chase_direction_container.hide()
     left_col_layout.addWidget(color_and_dial_container)
 
     self.bright_label = QLabel("Brightness: <b>100%</b>")
@@ -3813,8 +3933,10 @@ X-GNOME-Autostart-enabled=true
     self.mp_chasers_label = QLabel("Number of Chasers: <b>2</b>")
     chasers_h.addWidget(self.mp_chasers_label)
     self.mp_chasers_slider = QSlider(Qt.Orientation.Horizontal)
-    self.mp_chasers_slider.setRange(1, 6)
-    self.mp_chasers_slider.setValue(2)
+    self.mp_chasers_slider.setRange(0, len(CHASER_COUNTS) - 1)
+    self.mp_chasers_slider.setSingleStep(1)
+    self.mp_chasers_slider.setPageStep(1)
+    self.mp_chasers_slider.setValue(CHASER_COUNTS.index(2))
     self.mp_chasers_slider.valueChanged.connect(self.on_mousepad_params_changed)
     chasers_h.addWidget(self.mp_chasers_slider)
     mp_layout.addWidget(self.mp_chasers_row)
@@ -4059,9 +4181,37 @@ X-GNOME-Autostart-enabled=true
     if target in targets and hasattr(self, "device_subtabs"):
       self.device_subtabs.setCurrentIndex(targets.index(target))
 
+  def _effective_color_slot(self, st: dict) -> int:
+    try:
+      slot = int(st.get("active_slot", 1) or 1)
+    except (TypeError, ValueError):
+      slot = 1
+    effect_name = st.get("effect", "Static (Custom Color)")
+    if effect_name == "Static (Custom Color)":
+      return 1
+    if self.current_target == "mousepad":
+      if effect_name == "Chase":
+        chasers = self._normalize_chaser_count(st.get("chasers", 2))
+        return 2 if (slot == 2 and chasers > 1) else 1
+      if effect_name in ("Bounce", "Cardinal Bloom"):
+        return 2 if slot == 2 else 1
+      return 1
+    if self.current_target == "keyboard":
+      if effect_name == "Two-Color Breathe":
+        return 2 if slot == 2 else 1
+      if effect_name == "Wave":
+        return slot if slot in (1, 2, 3) else 1
+      return 1
+    return 1
+
   def set_active_color_slot(self, slot_num):
     st = self.device_states[self.current_target]
-    st["active_slot"] = slot_num
+    st["active_slot"] = int(slot_num)
+    st["active_slot"] = self._effective_color_slot(st)
+    self.refresh_lighting_ui_from_state()
+
+  def set_chase_direction(self, clockwise: bool):
+    self.device_states["mousepad"]["chase_clockwise"] = bool(clockwise)
     self.refresh_lighting_ui_from_state()
 
   def _format_mp_speed_label(self, effect_name: str, rate: int) -> str:
@@ -4076,18 +4226,26 @@ X-GNOME-Autostart-enabled=true
   def on_mousepad_params_changed(self):
     st = self.device_states["mousepad"]
     speed = self.mp_speed_slider.value()
-    chasers = self.mp_chasers_slider.value()
+    idx = max(0, min(len(CHASER_COUNTS) - 1, self.mp_chasers_slider.value()))
+    chasers = CHASER_COUNTS[idx]
     fade = self.mp_fade_slider.value()
 
+    prev_chasers = self._normalize_chaser_count(st.get("chasers", 2))
     st["speed"] = speed
     st["chasers"] = chasers
     st["tail_fade"] = fade
+
+    if st.get("effect") == "Chase" and chasers <= 1 and st.get("active_slot", 1) == 2:
+      st["active_slot"] = 1
 
     self.mp_speed_label.setText(
         self._format_mp_speed_label(st.get("effect", "Chase"), speed)
     )
     self.mp_chasers_label.setText(f"Number of Chasers: <b>{chasers}</b>")
     self.mp_fade_label.setText(f"Tail Fade: <b>{fade}%</b>")
+
+    if prev_chasers != chasers and st.get("effect") == "Chase":
+      self.refresh_lighting_ui_from_state()
 
   def on_wave_dial_changed(self, value):
     snapped_val = round(value / 5.0) * 5
@@ -4102,7 +4260,12 @@ X-GNOME-Autostart-enabled=true
 
   def refresh_lighting_ui_from_state(self):
     st = self.device_states[self.current_target]
-    active_slot = st.get("active_slot", 1)
+    effect_name = st.get("effect", "Static (Custom Color)")
+    chasers_count = self._normalize_chaser_count(st.get("chasers", 2))
+    st["chasers"] = chasers_count
+
+    active_slot = self._effective_color_slot(st)
+    st["active_slot"] = active_slot
 
     self.effect_combo.blockSignals(True)
     self.bright_slider.blockSignals(True)
@@ -4114,13 +4277,13 @@ X-GNOME-Autostart-enabled=true
     self.mp_fade_slider.blockSignals(True)
     self.hex_input.blockSignals(True)
 
-    effect_name = st.get("effect", "Static (Custom Color)")
     self.effect_combo.setCurrentText(effect_name)
 
     is_kb_multi = (
         effect_name in ("Two-Color Breathe", "Wave")
         and self.current_target == "keyboard"
     )
+    is_mp_chase = effect_name == "Chase" and self.current_target == "mousepad"
     is_mp_multi = (
         effect_name in ("Bounce", "Cardinal Bloom")
         and self.current_target == "mousepad"
@@ -4136,7 +4299,15 @@ X-GNOME-Autostart-enabled=true
     )
     is_wave = effect_name == "Wave" and self.current_target == "keyboard"
 
-    self.color_blocks_container.setVisible(is_kb_multi or is_mp_multi)
+    show_second_color = is_kb_multi or is_mp_multi or (
+        is_mp_chase and chasers_count > 1
+    )
+
+    self.color_blocks_container.setVisible(
+        is_kb_multi or is_mp_multi or is_mp_chase
+    )
+    self.secondary_color_preview.setVisible(show_second_color)
+    self.secondary_color_preview_text.setVisible(show_second_color)
     self.tertiary_color_preview.setVisible(is_wave)
     self.tertiary_color_preview_text.setVisible(is_wave)
 
@@ -4146,6 +4317,9 @@ X-GNOME-Autostart-enabled=true
     elif self.current_target == "mousepad" and effect_name == "Bounce":
       self.color_preview_lbl_text.setText("Clockwise")
       self.secondary_color_preview_text.setText("Counter-Clockwise")
+    elif is_mp_chase:
+      self.color_preview_lbl_text.setText("Chaser Color 1")
+      self.secondary_color_preview_text.setText("Chaser Color 2")
     else:
       self.color_preview_lbl_text.setText("Color 1")
       self.secondary_color_preview_text.setText("Color 2")
@@ -4156,6 +4330,22 @@ X-GNOME-Autostart-enabled=true
       self.wave_dial.setValue(st.get("wave_angle", 0))
       self.wave_angle_val_lbl.setText(f"<b>{st.get('wave_angle', 0)}°</b>")
       self.wave_dial.blockSignals(False)
+
+    self.chase_direction_container.setVisible(is_mp_chase)
+    if is_mp_chase:
+      is_cw = bool(st.get("chase_clockwise", False))
+      active_dir = (
+          "background-color: #2e3b32; border: 1px solid #00ff00; color: #ffffff;"
+          " font-weight: bold; padding: 2px 8px;"
+      )
+      inactive_dir = (
+          "background-color: #1e1e1e; border: 1px solid #444444; color: #aaaaaa;"
+          " padding: 2px 8px;"
+      )
+      self.btn_chase_ccw.setChecked(not is_cw)
+      self.btn_chase_cw.setChecked(is_cw)
+      self.btn_chase_ccw.setStyleSheet(inactive_dir if is_cw else active_dir)
+      self.btn_chase_cw.setStyleSheet(active_dir if is_cw else inactive_dir)
 
     self.breathe_container.setVisible(is_kb_animated)
     self.mousepad_controls_container.setVisible(is_mp_animated)
@@ -4175,15 +4365,16 @@ X-GNOME-Autostart-enabled=true
 
     if self.current_target == "mousepad":
       sp = max(1, min(30, int(st.get("speed", 15))))
-      ch = st.get("chasers", 2)
       fd = st.get("tail_fade", 60)
       self.mp_speed_slider.setValue(sp)
-      self.mp_chasers_slider.setValue(ch)
+      self.mp_chasers_slider.setValue(CHASER_COUNTS.index(chasers_count))
       self.mp_fade_slider.setValue(fd)
       self.mp_speed_label.setText(
           self._format_mp_speed_label(effect_name, sp)
       )
-      self.mp_chasers_label.setText(f"Number of Chasers: <b>{ch}</b>")
+      self.mp_chasers_label.setText(
+          f"Number of Chasers: <b>{chasers_count}</b>"
+      )
       self.mp_fade_label.setText(f"Tail Fade: <b>{fd}%</b>")
 
     self.breathe_min_slider.setValue(st.get("breathe_min", 10))
@@ -4246,9 +4437,33 @@ X-GNOME-Autostart-enabled=true
     self.mp_fade_slider.blockSignals(False)
     self.hex_input.blockSignals(False)
 
-  def on_spectrum_color_picked(self, col: QColor):
+  def _apply_mousepad_static_color(self, col: QColor):
+    st = self.device_states["mousepad"]
+    r, g, b = col.red(), col.green(), col.blue()
+    brightness = max(0, min(100, int(st.get("brightness", 100))))
+    factor = brightness / 100.0
+    scaled = (
+        int(round(r * factor)),
+        int(round(g * factor)),
+        int(round(b * factor)),
+    )
+
+    if hasattr(self.razer, "_color"):
+      self.razer._color["mousemat"] = (r, g, b)
+    if hasattr(self.razer, "_level"):
+      self.razer._level["mousemat"] = brightness
+
+    if hasattr(self.razer, "set_mousemat_leds") and (
+        not hasattr(self.razer, "has") or self.razer.has("mousemat")
+    ):
+      self.razer.set_mousemat_leds([scaled] * 19)
+    elif hasattr(self.razer, "set_static"):
+      self.razer.set_static("mousepad", scaled[0], scaled[1], scaled[2])
+
+  def _apply_picked_color(self, col: QColor):
     st = self.device_states[self.current_target]
-    active_slot = st.get("active_slot", 1)
+    active_slot = self._effective_color_slot(st)
+    st["active_slot"] = active_slot
 
     if active_slot == 1:
       st["color"] = col
@@ -4266,9 +4481,16 @@ X-GNOME-Autostart-enabled=true
         ]
         self.active_paint_widget.on_local_color_picked(col)
       else:
-        self.apply_static_color_to_device(
-            self.current_target, col.red(), col.green(), col.blue()
-        )
+        if (
+            self.current_target != "mousepad"
+            or st.get("effect") == "Static (Custom Color)"
+        ):
+          if self.current_target == "mousepad":
+            self._apply_mousepad_static_color(col)
+          else:
+            self.apply_static_color_to_device(
+                self.current_target, col.red(), col.green(), col.blue()
+            )
         if hasattr(self, "active_paint_widget"):
           self.active_paint_widget.set_brush_color(col)
     elif active_slot == 2:
@@ -4279,8 +4501,10 @@ X-GNOME-Autostart-enabled=true
     self.hex_input.blockSignals(True)
     self.hex_input.setText(col.name())
     self.hex_input.blockSignals(False)
-
     self.refresh_lighting_ui_from_state()
+
+  def on_spectrum_color_picked(self, col: QColor):
+    self._apply_picked_color(col)
 
   def apply_color_from_hex(self):
     text = self.hex_input.text().strip()
@@ -4289,36 +4513,7 @@ X-GNOME-Autostart-enabled=true
 
     col = QColor(text)
     if col.isValid():
-      st = self.device_states[self.current_target]
-      active_slot = st.get("active_slot", 1)
-
-      if active_slot == 1:
-        st["color"] = col
-        if (
-            self.current_target == "mouse"
-            and hasattr(self, "active_paint_widget")
-            and isinstance(self.active_paint_widget, MouseZoneWidget)
-        ):
-          z_idx = self.active_paint_widget.selected_zone
-          self.active_paint_widget.current_color = col
-          self.active_paint_widget.color_buffer[z_idx] = [
-              col.red(),
-              col.green(),
-              col.blue(),
-          ]
-          self.active_paint_widget.on_local_color_picked(col)
-        else:
-          self.apply_static_color_to_device(
-              self.current_target, col.red(), col.green(), col.blue()
-          )
-          if hasattr(self, "active_paint_widget"):
-            self.active_paint_widget.set_brush_color(col)
-      elif active_slot == 2:
-        st["color2"] = col
-      else:
-        st["color3"] = col
-
-      self.refresh_lighting_ui_from_state()
+      self._apply_picked_color(col)
     else:
       QMessageBox.warning(
           self,
@@ -4336,6 +4531,8 @@ X-GNOME-Autostart-enabled=true
     effect_name = self.effect_combo.currentText()
     st = self.device_states[self.current_target]
     st["effect"] = effect_name
+    if effect_name == "Static (Custom Color)":
+      st["active_slot"] = 1
 
     is_animated = effect_name in (
         "Breathe",
@@ -4383,13 +4580,16 @@ X-GNOME-Autostart-enabled=true
       self.effect_combo.setCurrentText("Static (Custom Color)")
       self.effect_combo.blockSignals(False)
       st["effect"] = "Static (Custom Color)"
+      st["active_slot"] = 1
       is_animated = False
 
     col = st["color"]
     if is_animated:
       if effect_name in ("Breathe", "Two-Color Breathe"):
         st["breathe_val"] = st["breathe_min"]
-    else:
+    elif self.current_target == "mousepad" and effect_name == "Static (Custom Color)":
+      self._apply_mousepad_static_color(col)
+    elif self.current_target != "mousepad" or effect_name == "Static (Custom Color)":
       self.razer.set_static(
           self.current_target, col.red(), col.green(), col.blue()
       )
@@ -4525,22 +4725,34 @@ X-GNOME-Autostart-enabled=true
       ] * num_leds
 
     elif effect == "Chase":
-      step = (rate * num_leds / 60.0) * dt
+      is_cw = bool(st.get("chase_clockwise", False))
+      direction = -1.0 if is_cw else 1.0
+      step = (rate * num_leds / 60.0) * dt * direction
       st["phase"] = (float(st.get("phase", 0.0)) + step) % num_leds
       phase = int(st["phase"])
-      chasers = max(1, st.get("chasers", 2))
+      chasers = self._normalize_chaser_count(st.get("chasers", 2))
       fade_pct = st.get("tail_fade", 60) / 100.0
       tail_len = max(1, int(round((num_leds / chasers) * fade_pct)))
 
-      for c_idx in range(chasers):
-        head = (phase + int(round(c_idx * num_leds / chasers))) % num_leds
+      if chasers == 1:
+        chaser_specs = ((phase, c1),)
+      else:
+        chaser_specs = tuple(
+            (
+                (phase + int(round(c_idx * num_leds / chasers))) % num_leds,
+                c2 if (c_idx % 2 == 1) else c1,
+            )
+            for c_idx in range(chasers)
+        )
+
+      for head, ch_col in chaser_specs:
         for t in range(tail_len):
-          pos = (head - t) % num_leds
+          pos = (head + (t if is_cw else -t)) % num_leds
           intensity = ((tail_len - t) / tail_len) * bright
           leds[pos] = (
-              min(255, leds[pos][0] + int(c1.red() * intensity)),
-              min(255, leds[pos][1] + int(c1.green() * intensity)),
-              min(255, leds[pos][2] + int(c1.blue() * intensity)),
+              min(255, leds[pos][0] + int(ch_col.red() * intensity)),
+              min(255, leds[pos][1] + int(ch_col.green() * intensity)),
+              min(255, leds[pos][2] + int(ch_col.blue() * intensity)),
           )
 
     elif effect == "Bounce":

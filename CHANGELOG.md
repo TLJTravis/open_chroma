@@ -10,8 +10,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- SHA-256 checksum verification during installation.
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
+---
+
+## [1.2.0] - MouseMat Detection, Chase Controls & Profile Backup Rotation - 2026-12-04
+
+### Added
+* **Clockwise & Anticlockwise Chase Direction Controls:** Added directional toggle buttons to the Mouse Pad Chase lighting module (defaulting to anticlockwise) with per-profile direction persistence and step-sign inversion in `_step_mousepad_animation()`.
+* **Top Bar MouseMat Hardware Detection & Icon:** Added a **MouseMat** status indicator and thumbnail (`mousemat_icon_lbl` / `mousemat_lbl`) to the top hardware bar in `initUI()` and `update_detected_hardware_labels()` using `self.razer.name("mousemat")`.
+* **Custom Klingon-Emblem Firefly V2 MouseMat Asset (`assets/mousemat_default.png`):** Added a custom default icon styled after the Razer Firefly V2 with a neon green perimeter and Klingon Empire trefoil emblem.
+* **3-Slot Profile Backup Rotation & Auto-Recovery (`~/.config/naga_profiles.json.bak.1`–`.bak.3`):** Added `_is_valid_profile_json()` and `_rotate_profile_backups()` to validate existing profile JSON prior to rotation and maintain up to three rolling backups during `save_to_disk()` and `save_profiles_to_disk_silent()`.
+* **Automatic Corrupt Profile Fallback:** Updated `load_profiles()` to fall back cleanly across `.bak.1`, `.bak.2`, and `.bak.3` if the primary `naga_profiles.json` file is missing or corrupted, automatically restoring the primary file when recovered.
+
+### Changed
+* **Stepped Chaser Count Slider:** Replaced free/odd chaser count behavior on `mp_chasers_slider` with a stepped slider mapped to `CHASER_COUNTS = (1, 2, 4, 6, 8)` (slider indices `0..4`, defaulting to `2`), paired with `_normalize_chaser_count()` to snap legacy values.
+* **Conditional Chase Color Box Visibility:** Tied `secondary_color_preview` visibility in Chase mode to `chasers > 1` (hiding Chaser Color 2 when `chasers == 1` and resetting `active_slot` to `1`), alternating `c1` and `c2` evenly across the 19 LEDs when multiple chasers are active.
+
+### Fixed
+* **PyInstaller Bundled Asset Resolution (`get_asset_path()`):** Added `sys._MEIPASS` lookup ahead of local and `/usr/share/openchroma/assets` paths so standalone GitHub-built binaries resolve bundled `assets/` files without manual copying.
+* **OpenRazer-First MousePad Static Color Control:** Updated `razer_backend.py` to prioritize OpenRazer driver writes for static mousepad colors while reserving OpenRGB SDK for multi-zone mouse lighting.
+---
+
+## [1.1.7] - Atomic Profile Serialization & State Merge Hotfix - 2026-12-01
+
+### Fixed
+- **Atomic `QColor` JSON Serialization:** Updated `save_to_disk()` to convert `QColor` instances inside `color_buffer` to hex strings and write via a temporary file (`os.replace`) before updating `~/.config/naga_profiles.json`, preventing mid-write `TypeError` truncation.
+- **Safe Profile Lighting State Merge:** Updated `change_profile()` to merge saved `lighting_states` per device target (`mouse`, `keyboard`, `mousepad`) rather than overwriting `self.device_states`, preventing `KeyError` crashes when loading partial profile states.
 ---
 
 ## [1.1.6] - Save Workflow & JSON Profile Cleanup - 2026-12-01
