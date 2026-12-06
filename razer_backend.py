@@ -41,7 +41,17 @@ def resolve_openrgb_mousemat(client: Any) -> Any:
     for dev in devices:
         name = (getattr(dev, "name", "") or "").lower()
         dev_type = str(getattr(dev, "type", "") or "").lower()
-        if any(token in name for token in ("mousemat", "mouse mat", "mousepad", "mouse pad", "firefly", "goliathus")):
+        if any(
+            token in name
+            for token in (
+                "mousemat",
+                "mouse mat",
+                "mousepad",
+                "mouse pad",
+                "firefly",
+                "goliathus",
+            )
+        ):
             return dev
         if any(token in dev_type for token in ("mousemat", "mousepad")):
             return dev
@@ -114,6 +124,40 @@ class RazerBackend:
             and hasattr(dev.fx.advanced, "draw")
         )
 
+    def get_matrix_dimensions(self, kind: str) -> tuple[int, int] | None:
+        """Returns (rows, cols) for an OpenRazer matrix device, or None if unavailable."""
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        if not self._has_openrazer_matrix(dev):
+            return None
+        try:
+            rows = int(getattr(dev.fx.advanced, "rows", 0) or 0)
+            cols = int(getattr(dev.fx.advanced, "cols", 0) or 0)
+            if rows > 0 and cols > 0:
+                return (rows, cols)
+        except Exception:
+            pass
+        return None
+
+    def get_device_info(self, kind: str) -> dict[str, Any]:
+        """Returns capabilities and matrix/LED dimensions for a device role."""
+        resolved = self._resolve_kind(kind)
+        dev = self.devices.get(resolved)
+        dims = self.get_matrix_dimensions(resolved)
+        info: dict[str, Any] = {
+            "kind": resolved,
+            "present": self.has(resolved),
+            "name": self.name(resolved),
+            "has_matrix": dims is not None,
+            "has_static": self.has(resolved, "lighting_static"),
+            "has_brightness": self.has(resolved, "brightness"),
+            "has_dpi": self.has(resolved, "dpi") if resolved == "mouse" else False,
+            "has_poll_rate": self.has(resolved, "poll_rate"),
+            "rows": dims[0] if dims is not None else None,
+            "cols": dims[1] if dims is not None else None,
+        }
+        return info
+
     def name(self, kind: str) -> str:
         """Returns the human-readable device name for a device kind ('keyboard', 'mouse', 'mousemat')."""
         resolved = self._resolve_kind(kind)
@@ -134,7 +178,8 @@ class RazerBackend:
                     dname = str(getattr(d, "name", "") or "")
                     dtype = str(getattr(d, "type", "") or "").lower()
                     if "mouse" in dtype or any(
-                        tok in dname.lower() for tok in ("naga", "mouse", "deathadder", "basilisk", "viper")
+                        tok in dname.lower()
+                        for tok in ("naga", "mouse", "deathadder", "basilisk", "viper")
                     ):
                         if dname:
                             return dname
@@ -148,7 +193,10 @@ class RazerBackend:
             mname = str(getattr(mdev, "name", "") or "").lower()
             if any(tok in mname for tok in ("naga", "mmo", "trinity")):
                 return True
-            cols = getattr(getattr(getattr(mdev, "fx", None), "advanced", None), "cols", 0) or 0
+            cols = (
+                getattr(getattr(getattr(mdev, "fx", None), "advanced", None), "cols", 0)
+                or 0
+            )
             if int(cols) >= 7:
                 return True
 
@@ -275,13 +323,23 @@ class RazerBackend:
             for dev in devs:
                 dtype = str(getattr(dev, "type", "") or "").lower()
                 name = str(getattr(dev, "name", "") or "").lower()
-                if "keyboard" in dtype or "ornata" in name or "huntsman" in name or "blackwidow" in name:
+
+                if dtype == "keyboard" or (
+                    not dtype
+                    and any(tok in name for tok in ("keyboard", "ornata", "huntsman", "blackwidow", "cynosa", "tartarus"))
+                ):
                     if self.devices["keyboard"] is None:
                         self.devices["keyboard"] = dev
-                elif "mousemat" in dtype or "mousepad" in dtype or "firefly" in name or "goliathus" in name:
+                elif dtype in ("mousemat", "mousepad") or (
+                    not dtype
+                    and any(tok in name for tok in ("mousemat", "mousepad", "firefly", "goliathus", "strider"))
+                ):
                     if self.devices["mousemat"] is None:
                         self.devices["mousemat"] = dev
-                elif "mouse" in dtype or "naga" in name or "deathadder" in name or "basilisk" in name or "viper" in name:
+                elif dtype == "mouse" or (
+                    not dtype
+                    and any(tok in name for tok in ("mouse", "naga", "deathadder", "basilisk", "viper", "cobra", "mamba"))
+                ):
                     if self.devices["mouse"] is None:
                         self.devices["mouse"] = dev
         except Exception as e:
@@ -292,7 +350,9 @@ class RazerBackend:
     # [SECTION 4] OPENRGB CLIENT & COMMIT HELPERS
     # =================================================================
     @staticmethod
-    def _port_open(host: str = "127.0.0.1", port: int = 6742, timeout: float = 0.15) -> bool:
+    def _port_open(
+        host: str = "127.0.0.1", port: int = 6742, timeout: float = 0.15
+    ) -> bool:
         try:
             with socket.create_connection((host, port), timeout=timeout):
                 return True
@@ -320,7 +380,13 @@ class RazerBackend:
                     )
                 elif shutil.which("flatpak"):
                     subprocess.Popen(
-                        ["flatpak", "run", "org.openrgb.OpenRGB", "--server", "--startminimized"],
+                        [
+                            "flatpak",
+                            "run",
+                            "org.openrgb.OpenRGB",
+                            "--server",
+                            "--startminimized",
+                        ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
@@ -336,7 +402,11 @@ class RazerBackend:
             return None
 
         try:
-            self._rgb_client = OpenRGBClient("127.0.0.1", 6742, name="OpenChroma")
+            client = OpenRGBClient.__new__(OpenRGBClient)
+            client.plugins = []
+            OpenRGBClient.update_plugins = lambda self: None
+            OpenRGBClient.__init__(client, "127.0.0.1", 6742, name="OpenChroma")
+            self._rgb_client = client
             return self._rgb_client
         except Exception as e:
             logger.debug("OpenRGB connection failed: %s", e)
@@ -391,8 +461,10 @@ class RazerBackend:
             return False
         return True
 
-    def set_matrix_custom_frame(self, kind: str, frame: Sequence[Sequence[tuple[int, int, int]]]) -> bool:
-        """Writes a 2D RGB matrix frame to an OpenRazer device and flushes via draw()."""
+    def set_matrix_custom_frame(
+        self, kind: str, frame: Sequence[Sequence[tuple[int, int, int]]]
+    ) -> bool:
+        """Writes a 2D RGB matrix frame to an OpenRazer device bounded by its detected matrix size."""
         resolved = self._resolve_kind(kind)
         dev = self.devices.get(resolved)
         if not self._has_openrazer_matrix(dev) or not frame:
@@ -400,9 +472,14 @@ class RazerBackend:
 
         try:
             adv = dev.fx.advanced
-            max_rows = int(getattr(adv, "rows", len(frame)) or len(frame))
-            max_cols = int(getattr(adv, "cols", len(frame[0])) or len(frame[0]))
-            scale = self._level.get(resolved, 100) / 100.0 if resolved in self.software_dim else 1.0
+            dims = self.get_matrix_dimensions(resolved)
+            max_rows = dims[0] if dims is not None else len(frame)
+            max_cols = dims[1] if dims is not None else len(frame[0])
+            scale = (
+                self._level.get(resolved, 100) / 100.0
+                if resolved in self.software_dim
+                else 1.0
+            )
 
             for r_idx in range(min(max_rows, len(frame))):
                 row = frame[r_idx]
@@ -420,13 +497,16 @@ class RazerBackend:
             logger.warning("set_matrix_custom_frame(%s) failed: %s", resolved, e)
             return False
 
-    def _write_openrazer_mousemat_static(self, dev: Any, r: int, g: int, b: int) -> bool:
+    def _write_openrazer_mousemat_static(
+        self, dev: Any, r: int, g: int, b: int
+    ) -> bool:
         """Applies a solid color to an OpenRazer mousemat via matrix or static FX."""
         rgb = self._clamp_rgb((r, g, b))
         if self._has_openrazer_matrix(dev):
             try:
                 adv = dev.fx.advanced
-                cols = max(1, int(getattr(adv, "cols", 19) or 19))
+                dims = self.get_matrix_dimensions("mousemat")
+                cols = dims[1] if dims is not None else max(1, int(getattr(adv, "cols", 19) or 19))
                 for idx in range(cols):
                     adv.matrix[0, idx] = rgb
                 adv.draw()
@@ -435,11 +515,23 @@ class RazerBackend:
                 logger.warning("OpenRazer mousemat matrix static flush failed: %s", e)
 
         try:
-            if self.has("mousemat", "lighting_static") and hasattr(dev, "fx") and hasattr(dev.fx, "static"):
+            if (
+                self.has("mousemat", "lighting_static")
+                and hasattr(dev, "fx")
+                and hasattr(dev.fx, "static")
+            ):
                 dev.fx.static(*rgb)
-                if self.has("mousemat", "lighting_logo_static") and hasattr(dev, "fx") and hasattr(dev.fx, "misc"):
+                if (
+                    self.has("mousemat", "lighting_logo_static")
+                    and hasattr(dev, "fx")
+                    and hasattr(dev.fx, "misc")
+                ):
                     dev.fx.misc.logo.static(*rgb)
-                if self.has("mousemat", "lighting_scroll_static") and hasattr(dev, "fx") and hasattr(dev.fx, "misc"):
+                if (
+                    self.has("mousemat", "lighting_scroll_static")
+                    and hasattr(dev, "fx")
+                    and hasattr(dev.fx, "misc")
+                ):
                     dev.fx.misc.scroll_wheel.static(*rgb)
                 return True
         except Exception as e:
@@ -457,7 +549,8 @@ class RazerBackend:
             if self._has_openrazer_matrix(dev):
                 try:
                     adv = dev.fx.advanced
-                    cols = max(1, int(getattr(adv, "cols", len(leds)) or len(leds)))
+                    dims = self.get_matrix_dimensions("mousemat")
+                    cols = dims[1] if dims is not None else max(1, int(getattr(adv, "cols", len(leds)) or len(leds)))
                     for idx in range(cols):
                         adv.matrix[0, idx] = self._clamp_rgb(leds[idx % len(leds)])
                     adv.draw()
@@ -643,7 +736,10 @@ class RazerBackend:
             for d in devices:
                 dname = (getattr(d, "name", "") or "").lower()
                 dtype = str(getattr(d, "type", "") or "").lower()
-                if "mouse" in dtype or any(tok in dname for tok in ("naga", "mouse", "deathadder", "basilisk", "viper")):
+                if "mouse" in dtype or any(
+                    tok in dname
+                    for tok in ("naga", "mouse", "deathadder", "basilisk", "viper")
+                ):
                     mouse_dev = d
                     break
             if mouse_dev is None:

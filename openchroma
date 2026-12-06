@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.0
+# Version: 1.2.1
 # Author: TLJTravis
 # Description: Per-profile key remapping (via kernel udev hwdb), automated window
 #              switching, and Chroma lighting. Supports Wayland & X11 across
@@ -95,6 +95,7 @@ except ImportError:
 from razer_backend import (
     DEFAULT_KEYPAD_RGB,
     DEFAULT_LOGO_RGB,
+    DEFAULT_MOUSEMAT_RGB,
     DEFAULT_SCROLL_RGB,
     RazerBackend,
 )
@@ -104,7 +105,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -115,6 +116,8 @@ PROFILE_FILE = os.path.expanduser("~/.config/naga_profiles.json")
 RAZER_VENDOR_ID = 0x1532
 GAME_RGB_STOP_DELAY_SEC = 9.0
 CHASER_COUNTS = (1, 2, 4, 6, 8)
+DEFAULT_KBD_MATRIX_DIMS = (6, 22)
+DEFAULT_MOUSEMAT_LED_COUNT = 19
 
 # --- START: Startup / Login Screen Color ---
 BOOT_RGB_HELPER = "/usr/local/bin/openchroma-apply-boot-rgb"
@@ -522,6 +525,23 @@ def get_cached_device_image(device_name, image_url, fallback="OpenChroma"):
   return local_path if os.path.exists(local_path) else None
 
 
+def build_keyboard_matrix_from_buffer(
+    color_buffer: dict, rows: int = 6, cols: int = 22
+) -> list[tuple[tuple[int, int, int], ...]]:
+  """Builds a bounded 2D RGB matrix frame from a key->RGB map for any detected matrix size."""
+  safe_rows = max(1, int(rows or DEFAULT_KBD_MATRIX_DIMS[0]))
+  safe_cols = max(1, int(cols or DEFAULT_KBD_MATRIX_DIMS[1]))
+  matrix = [[(0, 0, 0)] * safe_cols for _ in range(safe_rows)]
+  for key_name, rgb in (color_buffer or {}).items():
+    cells = KEYBOARD_COORDS_EXPANDED.get(key_name)
+    if cells:
+      color_tuple = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+      for r, c in cells:
+        if r < safe_rows and c < safe_cols:
+          matrix[r][c] = color_tuple
+  return [tuple(row) for row in matrix]
+
+
 # ==============================================================================
 # [04] KERNEL DRIVER BINDING & UDEV HWDB REMAPPER
 # ==============================================================================
@@ -542,8 +562,11 @@ def ensure_device_drivers():
         device_info = f.read().lower()
       if "mouse" in device_info or "naga" in device_info:
         driver_type = "razermouse"
-      elif any(k in device_info for k in ("firefly", "mousemat", "mousepad", "goliathus", "strider")):
-          driver_type = "razeraccessory"
+      elif any(
+          k in device_info
+          for k in ("firefly", "mousemat", "mousepad", "goliathus", "strider")
+      ):
+        driver_type = "razeraccessory"
 
       cmd = (
           f"echo '{device_id}' >"
@@ -1408,18 +1431,17 @@ class KeyboardEditorDialog(QDialog):
 
   def flush_frame(self):
     try:
-      matrix = [[(0, 0, 0)] * 22 for _ in range(6)]
-      for key_name, rgb in self.color_buffer.items():
-        cells = KEYBOARD_COORDS_EXPANDED.get(key_name)
-        if cells:
-          color_tuple = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
-          for r, c in cells:
-            matrix[r][c] = color_tuple
+      dims = (
+          self.razer.get_matrix_dimensions("keyboard")
+          if hasattr(self.razer, "get_matrix_dimensions")
+          else None
+      ) or DEFAULT_KBD_MATRIX_DIMS
+      matrix_tuples = build_keyboard_matrix_from_buffer(
+          self.color_buffer, rows=dims[0], cols=dims[1]
+      )
 
       if hasattr(self.razer, "set_matrix_custom_frame"):
-        self.razer.set_matrix_custom_frame(
-            "keyboard", [tuple(row) for row in matrix]
-        )
+        self.razer.set_matrix_custom_frame("keyboard", matrix_tuples)
         return
 
       import openrazer.client
@@ -1427,7 +1449,7 @@ class KeyboardEditorDialog(QDialog):
       device_manager = openrazer.client.DeviceManager()
       for device in device_manager.devices:
         if device.type == "keyboard":
-          for r_idx, row in enumerate(matrix):
+          for r_idx, row in enumerate(matrix_tuples):
             for c_idx, color in enumerate(row):
               device.fx.advanced.matrix[r_idx, c_idx] = color
           device.fx.advanced.draw()
@@ -1568,25 +1590,24 @@ class RazerGenieKeyboardWidget(QWidget):
         self.razer.set_matrix_effect_custom("keyboard")
         time.sleep(0.02)
 
-      matrix = [[(0, 0, 0)] * 22 for _ in range(6)]
-      for key_name, rgb in self.color_buffer.items():
-        cells = KEYBOARD_COORDS_EXPANDED.get(key_name)
-        if cells:
-          color_tuple = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
-          for r, c in cells:
-            matrix[r][c] = color_tuple
+      dims = (
+          self.razer.get_matrix_dimensions("keyboard")
+          if hasattr(self.razer, "get_matrix_dimensions")
+          else None
+      ) or DEFAULT_KBD_MATRIX_DIMS
+      matrix_tuples = build_keyboard_matrix_from_buffer(
+          self.color_buffer, rows=dims[0], cols=dims[1]
+      )
 
       if hasattr(self.razer, "set_matrix_custom_frame"):
-        self.razer.set_matrix_custom_frame(
-            "keyboard", [tuple(row) for row in matrix]
-        )
+        self.razer.set_matrix_custom_frame("keyboard", matrix_tuples)
       else:
         import openrazer.client
 
         device_manager = openrazer.client.DeviceManager()
         for device in device_manager.devices:
           if device.type == "keyboard":
-            for r_idx, row in enumerate(matrix):
+            for r_idx, row in enumerate(matrix_tuples):
               for c_idx, color in enumerate(row):
                 device.fx.advanced.matrix[r_idx, c_idx] = color
             device.fx.advanced.draw()
@@ -1660,7 +1681,7 @@ class NagaSynapseApp(QWidget):
             "wave_phase": 0.0,
         },
         "mousepad": {
-            "color": QColor(0, 255, 102),
+            "color": QColor(*DEFAULT_MOUSEMAT_RGB),
             "color2": QColor(255, 220, 0),
             "active_slot": 1,
             "effect": "Chase",
@@ -1704,6 +1725,52 @@ class NagaSynapseApp(QWidget):
     self.change_profile(0)
     self._defer_initial_rgb = False
     QTimer.singleShot(800, self.apply_startup_lighting_buffers)
+
+  def _get_keyboard_matrix_dims(self) -> tuple[int, int]:
+    """Queries detected keyboard matrix dimensions from RazerBackend with fallback."""
+    if hasattr(self.razer, "get_matrix_dimensions"):
+      dims = self.razer.get_matrix_dimensions("keyboard")
+      if dims and dims[0] > 0 and dims[1] > 0:
+        return dims
+    return DEFAULT_KBD_MATRIX_DIMS
+
+  def _get_mousemat_led_count(self) -> int:
+    """Queries detected mousemat LED strip length from RazerBackend with fallback."""
+    if hasattr(self.razer, "get_matrix_dimensions"):
+      dims = self.razer.get_matrix_dimensions("mousemat")
+      if dims and dims[1] > 0:
+        return max(1, int(dims[0]) * int(dims[1]))
+    return DEFAULT_MOUSEMAT_LED_COUNT
+
+  def rescan_connected_hardware(self):
+    """Refreshes OpenRazer/OpenRGB hardware discovery and updates UI controls."""
+    ensure_device_drivers()
+    self._cached_openrazer_kbd = None
+    if hasattr(self.razer, "refresh_devices"):
+      self.razer.refresh_devices()
+
+    was_mmo = self.is_mmo_mouse
+    self.is_mmo_mouse = self.detect_mmo_mouse()
+    self.update_detected_hardware_labels()
+
+    if hasattr(self, "poll_combo"):
+      self.poll_combo.blockSignals(True)
+      self.poll_combo.clear()
+      rates = [f"{r} Hz" for r in self.razer.supported_poll_rates()]
+      self.poll_combo.addItems(rates)
+      current_rate = self.razer.get_poll_rate()
+      if current_rate and f"{current_rate} Hz" in rates:
+        self.poll_combo.setCurrentText(f"{current_rate} Hz")
+      self.poll_combo.setEnabled(self.razer.has("mouse", "poll_rate"))
+      self.poll_combo.blockSignals(False)
+
+    if was_mmo != self.is_mmo_mouse:
+      self.set_panel_view("12-button" if self.is_mmo_mouse else "2-button")
+
+    if hasattr(self, "device_subtabs"):
+      self.on_device_subtab_changed(self.device_subtabs.currentIndex())
+
+    self.apply_startup_lighting_buffers()
 
   def showEvent(self, event):
     super().showEvent(event)
@@ -1998,7 +2065,7 @@ class NagaSynapseApp(QWidget):
       self.device_states.setdefault(
           "mousepad",
           {
-              "color": QColor(0, 255, 102),
+              "color": QColor(*DEFAULT_MOUSEMAT_RGB),
               "color2": QColor(255, 220, 0),
               "active_slot": 1,
               "effect": "Chase",
@@ -2580,6 +2647,15 @@ class NagaSynapseApp(QWidget):
     info_layout.addWidget(self.mousemat_lbl)
 
     info_layout.addStretch()
+
+    self.rescan_hw_btn = QPushButton("Rescan")
+    self.rescan_hw_btn.setFixedHeight(26)
+    self.rescan_hw_btn.setToolTip(
+        "Re-scan connected Razer keyboards, mice, and mousemats"
+    )
+    self.rescan_hw_btn.clicked.connect(self.rescan_connected_hardware)
+    info_layout.addWidget(self.rescan_hw_btn)
+
     main_layout.addWidget(self.device_info_card)
 
     self.tabs = QTabWidget()
@@ -2784,8 +2860,25 @@ class NagaSynapseApp(QWidget):
     self.tray_icon.show()
 
   def update_detected_hardware_labels(self):
-    kb_name = self.razer.name("keyboard")
-    mouse_name = self.razer.name("mouse")
+    kb_info = (
+        self.razer.get_device_info("keyboard")
+        if hasattr(self.razer, "get_device_info")
+        else {"name": self.razer.name("keyboard"), "present": False}
+    )
+    mouse_info = (
+        self.razer.get_device_info("mouse")
+        if hasattr(self.razer, "get_device_info")
+        else {"name": self.razer.name("mouse"), "present": False}
+    )
+    pad_info = (
+        self.razer.get_device_info("mousemat")
+        if hasattr(self.razer, "get_device_info")
+        else {"name": self.razer.name("mousemat"), "present": False}
+    )
+
+    kb_name = kb_info.get("name", "None")
+    mouse_name = mouse_info.get("name", "None")
+    mousemat_name = pad_info.get("name", "None")
 
     self.keyboard_lbl.setText(f"<b>Keyboard:</b> {html.escape(kb_name)}")
     mouse_text = f"<b>Mouse:</b> {html.escape(mouse_name)}"
@@ -2822,7 +2915,6 @@ class NagaSynapseApp(QWidget):
           )
       )
 
-    mousemat_name = self.razer.name("mousemat")
     self.mousemat_lbl.setText(f"<b>MouseMat:</b> {html.escape(mousemat_name)}")
 
     mousemat_image_path = get_cached_device_image(
@@ -4447,6 +4539,7 @@ X-GNOME-Autostart-enabled=true
         int(round(g * factor)),
         int(round(b * factor)),
     )
+    num_leds = self._get_mousemat_led_count()
 
     if hasattr(self.razer, "_color"):
       self.razer._color["mousemat"] = (r, g, b)
@@ -4456,7 +4549,7 @@ X-GNOME-Autostart-enabled=true
     if hasattr(self.razer, "set_mousemat_leds") and (
         not hasattr(self.razer, "has") or self.razer.has("mousemat")
     ):
-      self.razer.set_mousemat_leds([scaled] * 19)
+      self.razer.set_mousemat_leds([scaled] * num_leds)
     elif hasattr(self.razer, "set_static"):
       self.razer.set_static("mousepad", scaled[0], scaled[1], scaled[2])
 
@@ -4666,15 +4759,11 @@ X-GNOME-Autostart-enabled=true
         self.razer.set_matrix_effect_custom("keyboard")
       time.sleep(0.02)
 
-      matrix = [[(0, 0, 0)] * 22 for _ in range(6)]
-      for key_name, rgb in kb_buffer.items():
-        cells = KEYBOARD_COORDS_EXPANDED.get(key_name)
-        if cells:
-          color_tuple = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
-          for r, c in cells:
-            matrix[r][c] = color_tuple
-
-      self._push_keyboard_matrix([tuple(row) for row in matrix])
+      rows, cols = self._get_keyboard_matrix_dims()
+      matrix_tuples = build_keyboard_matrix_from_buffer(
+          kb_buffer, rows=rows, cols=cols
+      )
+      self._push_keyboard_matrix(matrix_tuples)
     except Exception as e:
       logger.error(f"Keyboard matrix restore failed: {e}")
 
@@ -4706,10 +4795,10 @@ X-GNOME-Autostart-enabled=true
 
     st = self.device_states.get("mousepad", {})
     effect = st.get("effect", "Chase")
-    num_leds = 19
+    num_leds = self._get_mousemat_led_count()
     dt = 0.04  # master_breathe_timer interval (40 ms)
     bright = st.get("brightness", 100) / 100.0
-    c1 = st.get("color", QColor(0, 255, 102))
+    c1 = st.get("color", QColor(*DEFAULT_MOUSEMAT_RGB))
     c2 = st.get("color2", QColor(255, 220, 0))
 
     leds = [(0, 0, 0)] * num_leds
@@ -4759,9 +4848,9 @@ X-GNOME-Autostart-enabled=true
       step = (rate * num_leds / 60.0) * dt
       st["phase"] = (float(st.get("phase", 0.0)) + step) % num_leds
       phase = int(st["phase"])
-      top_center = 9
+      top_center = num_leds // 2
       fade_pct = st.get("tail_fade", 60) / 100.0
-      tail_len = max(1, int(round(6 * fade_pct)))
+      tail_len = max(1, int(round(max(2, num_leds // 3) * fade_pct)))
 
       for t in range(tail_len):
         intensity = ((tail_len - t) / tail_len) * bright
@@ -4780,9 +4869,13 @@ X-GNOME-Autostart-enabled=true
         )
 
     elif effect == "Cardinal Bloom":
-      anchors = ((9, c1), (14, c2), (0, c1), (4, c2))
-      max_spread = 3
-      steps_per_cycle = max_spread * 2  # 0 -> 3 -> 0
+      q1 = num_leds // 2
+      q2 = (q1 + max(1, num_leds // 4)) % num_leds
+      q3 = 0
+      q4 = max(1, num_leds // 4) % num_leds
+      anchors = ((q1, c1), (q2, c2), (q3, c1), (q4, c2))
+      max_spread = max(1, num_leds // 6)
+      steps_per_cycle = max_spread * 2
       st["_bloom_acc"] = st.get("_bloom_acc", 0.0) + (
           rate * steps_per_cycle / 60.0
       ) * dt
@@ -4824,6 +4917,8 @@ X-GNOME-Autostart-enabled=true
       return
 
     try:
+      rows, cols = self._get_keyboard_matrix_dims()
+
       if effect_name == "Spectrum Cycling":
         speed = st.get("breathe_speed", 2)
         step = 1 if speed == 1 else (2 if speed == 2 else 4)
@@ -4834,8 +4929,8 @@ X-GNOME-Autostart-enabled=true
             255,
             int(255 * (st["brightness"] / 100.0)),
         )
-        solid_row = ((col.red(), col.green(), col.blue()),) * 22
-        self._push_keyboard_matrix([solid_row] * 6)
+        solid_row = ((col.red(), col.green(), col.blue()),) * cols
+        self._push_keyboard_matrix([solid_row] * rows)
         return
 
       if effect_name == "Wave":
@@ -4857,12 +4952,15 @@ X-GNOME-Autostart-enabled=true
         r2, g2, b2 = c2.red(), c2.green(), c2.blue()
         r3, g3, b3 = c3.red(), c3.green(), c3.blue()
 
+        row_denom = max(1.0, float(rows - 1))
+        col_denom = max(1.0, float(cols - 1))
+
         matrix_tuples = []
-        for r in range(6):
-          row_proj = (r / 5.0) * sin_a - wave_phase
+        for r in range(rows):
+          row_proj = (r / row_denom) * sin_a - wave_phase
           row_colors = []
-          for c in range(22):
-            val = ((c / 21.0) * cos_a + row_proj) % 1.0
+          for c in range(cols):
+            val = ((c / col_denom) * cos_a + row_proj) % 1.0
             if val < 0.5:
               t = val * 2.0
               red = int((r1 + t * (r2 - r1)) * brightness_factor)
@@ -4919,13 +5017,11 @@ X-GNOME-Autostart-enabled=true
                 int(c1.green() + t * (c2.green() - c1.green())),
                 int(c1.blue() + t * (c2.blue() - c1.blue())),
             ),
-        ) * 22
-        self._push_keyboard_matrix([solid_row] * 6)
+        ) * cols
+        self._push_keyboard_matrix([solid_row] * rows)
         return
 
       factor = current_v / 100.0
-      matrix = [[(0, 0, 0)] * 22 for _ in range(6)]
-
       current_prof = self.get_active_profile_name()
       kb_buffer = (
           self.profiles.get(current_prof, {})
@@ -4933,6 +5029,19 @@ X-GNOME-Autostart-enabled=true
           .get("keyboard", {})
       )
 
+      if not kb_buffer:
+        c1 = st["color"]
+        solid_row = (
+            (
+                int(c1.red() * factor),
+                int(c1.green() * factor),
+                int(c1.blue() * factor),
+            ),
+        ) * cols
+        self._push_keyboard_matrix([solid_row] * rows)
+        return
+
+      matrix = [[(0, 0, 0)] * cols for _ in range(rows)]
       for key_name, rgb in kb_buffer.items():
         cells = KEYBOARD_COORDS_EXPANDED.get(key_name)
         if cells:
@@ -4942,12 +5051,12 @@ X-GNOME-Autostart-enabled=true
               int(rgb[2] * factor),
           )
           for r, c in cells:
-            matrix[r][c] = scaled_rgb
+            if r < rows and c < cols:
+              matrix[r][c] = scaled_rgb
 
       self._push_keyboard_matrix([tuple(row) for row in matrix])
     except Exception as e:
       logger.error(f"Animation frame error: {e}")
-
 
 # ==============================================================================
 # [08] APPLICATION ENTRYPOINT

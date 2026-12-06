@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## What's Changed in v1.2.1
+
+### Hardware Discovery & Hot-Plug Support
+- **Dynamic Matrix & LED Sizing:** OpenChroma now queries real hardware matrix dimensions (`rows x cols`) and mousemat LED counts directly from `RazerBackend`, adapting lighting animations and custom frames to the connected Razer keyboard or mousemat.
+- **Live Hardware Rescan:** Added a **Rescan** button to the top status bar to re-enumerate connected Razer keyboards, mice, and mousemats on the fly without restarting the application.
+
+### Lighting Fixes
+- **Single-Color Keyboard Breathe:** Fixed an issue where single-color **Breathe** mode left the keyboard dark if the active profile did not have a custom per-key layout saved; it now pulses the selected primary color across the full keyboard matrix.
+---
+
 ## [1.2.0] - MouseMat Detection, Chase Controls & Profile Backup Rotation - 2026-12-04
 
 ### Added
