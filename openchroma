@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.1
+# Version: 1.2.2
 # Author: TLJTravis
 # Description: Per-profile key remapping (via kernel udev hwdb), automated window
 #              switching, and Chroma lighting. Supports Wayland & X11 across
@@ -105,7 +105,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -580,7 +580,7 @@ def ensure_device_drivers():
 
 
 class HwdbRemapper:
-  """Applies per-profile Razer Naga Trinity side-button mappings via kernel udev hwdb.
+  """Applies per-profile Razer Naga side-button mappings via kernel udev hwdb.
 
   Eliminates exclusive evdev grabbing and /dev/uinput virtual devices so
   remapping is 100% Wayland/X11 compatible and safe with anti-cheat software.
@@ -600,6 +600,29 @@ class HwdbRemapper:
       "11": "7002d",
       "12": "7002e",
   }
+
+  NAGA_PRODUCT_IDS = {
+      "trinity": ("0067",),
+      "v2 hyperspeed": ("00b4", "00b5"),  # 2.4GHz dongle + Bluetooth
+      "v2 pro": ("00a7", "00a8"),         # Wired + 2.4GHz dongle
+      "pro": ("008f", "0090"),            # Wired + 2.4GHz dongle
+      "naga x": ("0096",),
+      "left-handed": ("008d",),
+      "hex v2": ("0050",),
+  }
+
+  ALL_NAGA_PIDS = (
+      "0067",
+      "00b4",
+      "00b5",
+      "00a7",
+      "00a8",
+      "008f",
+      "0090",
+      "0096",
+      "008d",
+      "0050",
+  )
 
   KEY_TO_HWDB = {
       "1": "1",
@@ -649,11 +672,33 @@ class HwdbRemapper:
       "backspace": "backspace",
   }
 
-  def __init__(self):
+  def __init__(self, razer_backend=None):
+    self.razer = razer_backend
     self.stage_path = f"/run/user/{os.getuid()}/openchroma-naga.hwdb"
     self.helper_bin = "/usr/local/bin/openchroma-apply-hwdb"
     self._last_written_content = None
     self._lock = threading.Lock()
+
+  def _resolve_naga_pids(self) -> tuple[str, ...]:
+    """Detects the connected Naga USB PID from OpenRazer/sysfs, falling back to all Naga PIDs."""
+    detected_pids = []
+    for hid_path in glob.glob("/sys/bus/hid/devices/*:1532:*"):
+      parts = os.path.basename(hid_path).split(":")
+      if len(parts) >= 3:
+        pid = parts[2].split(".")[0].lower().zfill(4)
+        if pid in self.ALL_NAGA_PIDS and pid not in detected_pids:
+          detected_pids.append(pid)
+    if detected_pids:
+      return tuple(detected_pids)
+
+    if self.razer is not None:
+      mouse_name = (self.razer.name("mouse") or "").lower()
+      if "naga" in mouse_name:
+        for model_key, pids in self.NAGA_PRODUCT_IDS.items():
+          if model_key in mouse_name:
+            return pids
+
+    return self.ALL_NAGA_PIDS
 
   def _translate_action(self, action_str: str):
     if not action_str or not str(action_str).strip():
@@ -672,12 +717,16 @@ class HwdbRemapper:
     return None
 
   def build_hwdb_content(self, bindings: dict) -> str:
-    lines = ["evdev:input:b0003v1532p0067*"]
-    for btn_num, scancode in self.NAGA_SCANCODES.items():
-      target_action = bindings.get(btn_num, "")
-      hwdb_key = self._translate_action(target_action)
-      if hwdb_key:
-        lines.append(f" KEYBOARD_KEY_{scancode}={hwdb_key}")
+    pids = self._resolve_naga_pids()
+    lines = []
+    for pid in pids:
+      lines.append(f"evdev:input:b0003v1532p{pid}*")
+      lines.append(f"evdev:input:b0005v1532p{pid}*")
+      for btn_num, scancode in self.NAGA_SCANCODES.items():
+        target_action = bindings.get(btn_num, "")
+        hwdb_key = self._translate_action(target_action)
+        if hwdb_key:
+          lines.append(f" KEYBOARD_KEY_{scancode}={hwdb_key}")
     return "\n".join(lines) + "\n"
 
   def apply_bindings(self, bindings: dict):
@@ -704,7 +753,7 @@ class HwdbRemapper:
         )
         if res.returncode == 0:
           self._last_written_content = content
-          logger.info("Applied Naga Trinity udev hwdb profile mapping.")
+          logger.info("Applied Naga udev hwdb profile mapping.")
         else:
           logger.warning(
               f"openchroma-apply-hwdb returned {res.returncode}: {res.stderr.strip()}"
@@ -1714,7 +1763,7 @@ class NagaSynapseApp(QWidget):
     self.profile_timer.timeout.connect(self.poll_active_window)
     self.profile_timer.start(1500)
 
-    self.hwdb_remapper = HwdbRemapper()
+    self.hwdb_remapper = HwdbRemapper(self.razer)
 
     if self.is_mmo_mouse:
       self.set_panel_view("12-button")
@@ -1770,6 +1819,10 @@ class NagaSynapseApp(QWidget):
     if hasattr(self, "device_subtabs"):
       self.on_device_subtab_changed(self.device_subtabs.currentIndex())
 
+    if hasattr(self, "hwdb_remapper"):
+      self.hwdb_remapper._last_written_content = None
+      self.hwdb_remapper.apply_bindings(self.get_active_bindings())
+
     self.apply_startup_lighting_buffers()
 
   def showEvent(self, event):
@@ -1812,6 +1865,27 @@ class NagaSynapseApp(QWidget):
       return isinstance(data, dict) and len(data) > 0
     except Exception:
       return False
+
+  def learn_current_window_for_profile(self, profile_name: str):
+    if not profile_name or profile_name == "Default Profile":
+      return
+    win_id, class_tokens, window_title = self.get_active_window_info()
+    if should_ignore_window(window_title, " ".join(class_tokens)):
+      return
+
+    proc_info = self._inspect_window_process(win_id)
+    tokens = list(dict.fromkeys(
+        class_tokens
+        + proc_info["exe_names"]
+        + ([proc_info["steam_app_id"]] if proc_info["steam_app_id"] else [])
+    ))
+    clean_title = window_title.strip().lower()
+    if len(clean_title) > 3 and "openchroma" not in clean_title:
+      tokens.append(clean_title)
+
+    for item in tokens:
+      if item and item not in ("wine", "wine64", "wineserver", "steam_proton", "openchroma"):
+        self.register_active_alias(profile_name, item)
 
   def _rotate_profile_backups(self):
     # Only rotate if the current live file parses cleanly as non-empty JSON
@@ -1910,6 +1984,10 @@ class NagaSynapseApp(QWidget):
       prof_name = sender_combo.currentText()
       self.sync_all_profile_dropdowns(prof_name)
       self.change_profile(0)
+      if prof_name != "Default Profile":
+        QTimer.singleShot(
+            3000, lambda p=prof_name: self.learn_current_window_for_profile(p)
+        )
 
   def register_active_alias(self, profile_name, new_identifier):
     if not new_identifier or profile_name not in self.profiles:
@@ -2411,9 +2489,19 @@ class NagaSynapseApp(QWidget):
   def get_active_window_info(self):
     wm_class = ""
     title = ""
+    win_id = ""
 
     if self.session_type != "wayland" or os.environ.get("DISPLAY"):
       try:
+        id_res = subprocess.run(
+            ["xdotool", "getactivewindow"],
+            capture_output=True,
+            text=True,
+            timeout=0.2,
+        )
+        if id_res.returncode == 0:
+          win_id = id_res.stdout.strip()
+
         class_res = subprocess.run(
             ["xdotool", "getactivewindow", "getwindowclassname"],
             capture_output=True,
@@ -2433,7 +2521,10 @@ class NagaSynapseApp(QWidget):
           title = title_res.stdout.strip().lower()
 
         if wm_class or title:
-          return "x11_win", [wm_class], title
+          tokens = [wm_class] if wm_class else []
+          if wm_class.endswith(".exe"):
+            tokens.append(wm_class.removesuffix(".exe"))
+          return win_id, tokens, title
       except Exception:
         pass
 
@@ -2456,11 +2547,11 @@ class NagaSynapseApp(QWidget):
           val = str(result[1]).strip()
           if ":::" in val:
             w_class, w_title = val.split(":::", 1)
-            return (
-                "wayland_win",
-                [w_class.lower().strip()],
-                w_title.lower().strip(),
-            )
+            clean_c = w_class.lower().strip()
+            tokens = [clean_c] if clean_c else []
+            if clean_c.endswith(".exe"):
+              tokens.append(clean_c.removesuffix(".exe"))
+            return "", tokens, w_title.lower().strip()
       except Exception:
         pass
 
@@ -2482,34 +2573,65 @@ class NagaSynapseApp(QWidget):
           self._is_game_window_active(active_prof, window_title, class_tokens)
       )
 
-  def get_process_cmdline(self, win_id):
+  def _inspect_window_process(self, win_id: str) -> dict:
+    """Reads /proc/<pid> cmdline, exe, and Steam/Bottles env vars for an X11 window."""
+    info = {"pid": "", "cmdline": "", "steam_app_id": "", "exe_names": []}
+    if not win_id or not str(win_id).isdigit():
+      return info
     try:
-      pid = self.ewmh.get_wm_pid(win_id) if hasattr(self, "ewmh") else None
-      if pid:
-        with open(f"/proc/{pid}/cmdline", "r") as f:
-          return f.read().replace("\x00", " ")
+      pid_res = subprocess.run(
+          ["xdotool", "getwindowpid", str(win_id)],
+          capture_output=True,
+          text=True,
+          timeout=0.2,
+      )
+      pid = pid_res.stdout.strip() if pid_res.returncode == 0 else ""
+      if not pid.isdigit():
+        return info
+      info["pid"] = pid
+
+      with open(f"/proc/{pid}/cmdline", "rb") as f:
+        args = [
+            a.decode("utf-8", errors="ignore")
+            for a in f.read().split(b"\x00")
+            if a
+        ]
+      info["cmdline"] = " ".join(args).lower()
+      for arg in args:
+        base = os.path.basename(arg.replace("\\", "/")).lower()
+        if base.endswith(".exe"):
+          info["exe_names"].extend([base, base.removesuffix(".exe")])
+
+      with open(f"/proc/{pid}/environ", "rb") as f:
+        for entry in f.read().split(b"\x00"):
+          if entry.startswith((b"SteamAppId=", b"SteamGameId=")):
+            app_id = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+            if app_id and app_id != "0":
+              info["steam_app_id"] = f"steam_app_{app_id}"
+              break
     except Exception:
       pass
-    return ""
+    return info
 
   def handle_auto_window_switch(self, window_info):
     win_id, class_tokens, window_title = window_info
-    matched_profile = None
-    matched_token = None
-
-    if should_ignore_window(window_title):
+    if should_ignore_window(window_title, " ".join(class_tokens)):
       self._sync_universal_game_rgb(False)
       return
 
     clean_title = window_title.strip().lower()
+    proc_info = self._inspect_window_process(win_id)
+    proc_cmdline = proc_info["cmdline"]
+    steam_token = proc_info["steam_app_id"]
 
-    proc_cmdline = ""
-    if any(
-        token in class_tokens
-        for token in ("steam_proton", "wine", "wine64", "wineserver")
-    ):
-      proc_cmdline = self.get_process_cmdline(win_id).lower()
+    # Combine X11 WM_CLASS tokens, /proc .exe names, and SteamAppId env token
+    all_tokens = list(dict.fromkeys(
+        class_tokens
+        + proc_info["exe_names"]
+        + ([steam_token] if steam_token else [])
+    ))
 
+    matched_profile = None
     for p, prof_data in self.profiles.items():
       p_lower = p.lower()
       aliases = (
@@ -2518,38 +2640,21 @@ class NagaSynapseApp(QWidget):
       if not aliases:
         aliases = [p_lower.replace(" ", "") + ".exe", p_lower]
 
+      norm_aliases = [a.lower().strip() for a in aliases if a]
       match_found = (
-          any(
-              any(alias.lower() == token for token in class_tokens)
-              for alias in aliases
-          )
-          or any(alias.lower() in clean_title for alias in aliases)
-          or (
-              proc_cmdline
-              and any(alias.lower() in proc_cmdline for alias in aliases)
-          )
+          any(alias in all_tokens for alias in norm_aliases)
+          or any(alias in clean_title for alias in norm_aliases)
+          or (proc_cmdline and any(alias in proc_cmdline for alias in norm_aliases))
       )
-
       if match_found:
         matched_profile = p
         break
 
-    if not matched_profile:
-      for app_token in class_tokens:
-        if app_token.startswith("steam_app_"):
-          for p, prof_data in self.profiles.items():
-            aliases = (
-                prof_data.get("aliases", [])
-                if isinstance(prof_data, dict)
-                else []
-            )
-            if app_token in [a.lower() for a in aliases]:
-              matched_profile = p
-              break
-          if not matched_profile:
-            matched_token = app_token
-            matched_profile = self.get_active_profile_name()
-            break
+    # Fallback: if an unrecognized steam_app_<id> is focused, bind it to the active non-default profile
+    if not matched_profile and steam_token:
+      active_prof = self.get_active_profile_name()
+      if active_prof != "Default Profile":
+        matched_profile = active_prof
 
     if matched_profile:
       current_selected = self.get_active_profile_name()
@@ -2557,14 +2662,14 @@ class NagaSynapseApp(QWidget):
         self.sync_all_profile_dropdowns(matched_profile)
         self.change_profile(0)
 
-      if matched_token:
-        self.register_active_alias(matched_profile, matched_token)
-      elif clean_title and len(clean_title) > 3:
-        if matched_profile != "Default Profile" and not proc_cmdline:
-          self.register_active_alias(matched_profile, clean_title)
+      # Persist discovered window title, WM_CLASS/.exe tokens, and steam_app_<id> into JSON
+      if matched_profile != "Default Profile":
+        for discovered in all_tokens + ([clean_title] if len(clean_title) > 3 else []):
+          if discovered not in ("wine", "wine64", "wineserver", "steam_proton"):
+            self.register_active_alias(matched_profile, discovered)
 
       self._sync_universal_game_rgb(
-          self._is_game_window_active(matched_profile, clean_title, class_tokens)
+          self._is_game_window_active(matched_profile, clean_title, all_tokens)
       )
     else:
       self._sync_universal_game_rgb(False)
@@ -2944,6 +3049,10 @@ class NagaSynapseApp(QWidget):
   def select_profile_from_tray(self, profile_name):
     self.sync_all_profile_dropdowns(profile_name)
     self.change_profile(0)
+    if prof_name != "Default Profile":
+        QTimer.singleShot(
+            3000, lambda p=prof_name: self.learn_current_window_for_profile(p)
+        )
 
   def handle_tray_activation(self, reason):
     if reason == QSystemTrayIcon.ActivationReason.Trigger:

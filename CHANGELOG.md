@@ -9,8 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+
 ### Planned
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
+---
+
+## [1.2.2] Dynamic Multi-Model Razer Naga PID Detection - 2026-12-11
+
+### Added
+- **Dynamic Multi-Model Razer Naga PID Detection (`HwdbRemapper`):** Replaced the hardcoded Naga Trinity USB PID (`0x0067`) with dynamic hardware resolution (`_resolve_naga_pids()`) across `/sys/bus/hid/devices` and `RazerBackend`, supporting USB (`b0003`) and Bluetooth (`b0005`) `udev` `hwdb` side-button remapping for the **Naga Trinity** (`0067`), **Naga V2 HyperSpeed** (`00b4` / `00b5`), **Naga V2 Pro** (`00a7` / `00a8`), **Naga Pro** (`008f` / `0090`), **Naga X** (`0096`), **Naga Left-Handed** (`008d`), and **Naga Hex V2** (`0050`), with automatic `hwdb` cache invalidation during live hardware rescans.
 ---
 
 ## What's Changed in v1.2.1
