@@ -2,17 +2,18 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.2
+# Version: 1.2.5
 # Author: TLJTravis
-# Description: Per-profile key remapping (via kernel udev hwdb), automated window
-#              switching, and Chroma lighting. Supports Wayland & X11 across
-#              GNOME, Cinnamon, KDE, and XFCE via multi-backend detection.
+# Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
+#              evdev/uinput chord engine), automated window switching, and
+#              Chroma lighting. Supports Wayland & X11 across GNOME, Cinnamon,
+#              KDE, and XFCE via multi-backend detection.
 #
 # MODULE INDEX:
 #   [01] IMPORTS & RUNTIME PATH SETUP
 #   [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 #   [03] ASSET RESOLUTION & DEVICE MATCHING UTILITIES
-#   [04] KERNEL DRIVER BINDING & UDEV HWDB REMAPPER
+#   [04] KERNEL DRIVER BINDING, HYBRID CHORD ENGINE & UDEV HWDB REMAPPER
 #   [05] CUSTOM PYQT6 WIDGETS (OSD, GAMUT SPECTRUM, DIAL)
 #   [06] PERIPHERAL LIGHTING EDITORS (MOUSE ZONES & KEYBOARD MATRIX)
 #   [07] MAIN APPLICATION CONTROLLER (NagaSynapseApp)
@@ -33,6 +34,8 @@ import logging
 import math
 import os
 from pathlib import Path
+import select
+import socket
 import shutil
 import subprocess
 import sys
@@ -44,7 +47,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, "/usr/share/openchroma")
 
-from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -76,6 +79,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QStackedLayout,
     QStyle,
@@ -92,6 +96,17 @@ try:
 except ImportError:
   HAS_DBUS = False
 
+try:
+  import evdev
+  from evdev import UInput, ecodes as e
+
+  HAS_EVDEV = True
+except ImportError:
+  evdev = None
+  UInput = None
+  e = None
+  HAS_EVDEV = False
+
 from razer_backend import (
     DEFAULT_KEYPAD_RGB,
     DEFAULT_LOGO_RGB,
@@ -105,7 +120,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.2"
+__version__ = "1.2.5"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -543,7 +558,7 @@ def build_keyboard_matrix_from_buffer(
 
 
 # ==============================================================================
-# [04] KERNEL DRIVER BINDING & UDEV HWDB REMAPPER
+# [04] KERNEL DRIVER BINDING, HYBRID CHORD ENGINE & UDEV HWDB REMAPPER
 # ==============================================================================
 
 def ensure_device_drivers():
@@ -579,11 +594,240 @@ def ensure_device_drivers():
     logger.error(f"Failed to bind device drivers: {e}")
 
 
-class HwdbRemapper:
-  """Applies per-profile Razer Naga side-button mappings via kernel udev hwdb.
+# Known Naga USB/Bluetooth PIDs (Trinity, V2 HyperSpeed, V2 Pro, Pro, X, Left-Handed, Chroma, Hex V2)
+ALL_NAGA_PIDS_INT = frozenset({
+    0x0067,  # Naga Trinity
+    0x00B4,  # Naga V2 HyperSpeed (2.4GHz)
+    0x00B5,  # Naga V2 HyperSpeed (Bluetooth)
+    0x00A7,  # Naga V2 Pro (Wired)
+    0x00A8,  # Naga V2 Pro (Wireless)
+    0x008F,  # Naga Pro (Wired)
+    0x0090,  # Naga Pro (Wireless)
+    0x0096,  # Naga X
+    0x008D,  # Naga Left-Handed Edition
+    0x0053,  # Naga Chroma
+    0x0050,  # Naga Hex V2
+    0x0040,  # Naga Epic Chroma
+})
 
-  Eliminates exclusive evdev grabbing and /dev/uinput virtual devices so
-  remapping is 100% Wayland/X11 compatible and safe with anti-cheat software.
+
+def find_naga_keypad_paths() -> list[str]:
+  """Finds all Razer Naga evdev nodes that emit keypad keys or F13-F24 chord triggers."""
+  if not HAS_EVDEV:
+    return []
+
+  keypad_paths = []
+  for path in evdev.list_devices():
+    dev = None
+    try:
+      dev = evdev.InputDevice(path)
+      if dev.info.vendor != RAZER_VENDOR_ID:
+        continue
+
+      name_lower = (dev.name or "").lower()
+      if dev.info.product not in ALL_NAGA_PIDS_INT and "naga" not in name_lower:
+        continue
+
+      caps = dev.capabilities()
+      keys = set(caps.get(e.EV_KEY, []))
+      has_unmapped = {e.KEY_1, e.KEY_2, e.KEY_3, e.KEY_4, e.KEY_5, e.KEY_6}.issubset(keys)
+      has_triggers = bool(keys & {
+          e.BTN_MIDDLE,
+          e.KEY_F13, e.KEY_F14, e.KEY_F15, e.KEY_F16, e.KEY_F17, e.KEY_F18,
+          e.KEY_F19, e.KEY_F20, e.KEY_F21, e.KEY_F22, e.KEY_F23, e.KEY_F24,
+      })
+      if has_unmapped or has_triggers:
+        keypad_paths.append(path)
+    except OSError:
+      continue
+    finally:
+      if dev is not None:
+        try:
+          dev.close()
+        except OSError:
+          pass
+  return keypad_paths
+
+class FastChordEngine:
+  """Zero-polling, non-grabbing evdev -> uinput multi-key chord translator.
+
+  - Sleeps in kernel select() at 0.0% CPU until an F13-F24 trigger arrives.
+  - Never calls dev.grab() and never opens pointer (EV_REL) nodes.
+  - Only creates /dev/uinput when the active profile contains '+' chords;
+    tears down /dev/uinput immediately when switching to single-key profiles.
+  - Works identically on X11 and Wayland.
+  """
+
+  def __init__(self):
+    self._thread: Optional[threading.Thread] = None
+    self._stop_r: Optional[int] = None
+    self._stop_w: Optional[int] = None
+    self._chord_map: dict[int, list[int]] = {}
+    self._active_paths: tuple[str, ...] = ()
+    self.last_error: str = ""
+
+  @property
+  def is_running(self) -> bool:
+    return self._thread is not None and self._thread.is_alive()
+
+  def start(self, chord_map: dict[int, list[int]]) -> bool:
+    """Starts the chord worker if chord_map is non-empty; otherwise stops it."""
+    if not chord_map:
+      self.stop()
+      self.last_error = ""
+      return True
+
+    if not HAS_EVDEV:
+      self.stop()
+      self.last_error = "python3-evdev not installed"
+      logger.warning("Multi-key chords require python3-evdev.")
+      return False
+
+    keypad_paths = tuple(find_naga_keypad_paths())
+    if not keypad_paths:
+      self.stop()
+      self.last_error = "Naga keypad evdev node not accessible (check input/plugdev permissions)"
+      logger.warning("No accessible Razer Naga keypad evdev nodes found.")
+      return False
+
+    if (
+        self.is_running
+        and chord_map == self._chord_map
+        and keypad_paths == self._active_paths
+    ):
+      return True
+
+    self.stop()
+    self._chord_map = dict(chord_map)
+    self._active_paths = keypad_paths
+    self.last_error = ""
+
+    self._stop_r, self._stop_w = os.pipe()
+    self._thread = threading.Thread(
+        target=self._run,
+        args=(keypad_paths, dict(chord_map), self._stop_r),
+        name="OpenChromaChordEngine",
+        daemon=True,
+    )
+    self._thread.start()
+    return True
+
+  def stop(self) -> None:
+    """Immediately wakes select(), closes /dev/uinput, and destroys virtual device."""
+    if self._stop_w is not None:
+      try:
+        os.write(self._stop_w, b"\x00")
+      except OSError:
+        pass
+    if self._thread is not None:
+      self._thread.join(timeout=0.5)
+      self._thread = None
+    for fd in (self._stop_r, self._stop_w):
+      if fd is not None:
+        try:
+          os.close(fd)
+        except OSError:
+          pass
+    self._stop_r = None
+    self._stop_w = None
+    self._chord_map = {}
+    self._active_paths = ()
+
+  def _run(
+      self,
+      keypad_paths: tuple[str, ...],
+      chord_map: dict[int, list[int]],
+      stop_fd: int,
+  ) -> None:
+    needed_keys = sorted({code for combo in chord_map.values() for code in combo})
+    cap = {e.EV_KEY: needed_keys}
+
+    devices = []
+    ui = None
+    try:
+      for path in keypad_paths:
+        try:
+          devices.append(evdev.InputDevice(path))  # Passive O_RDONLY; NEVER grab()
+        except OSError as err:
+          logger.warning("Could not open Naga keypad %s: %s", path, err)
+
+      if not devices:
+        self.last_error = "Permission denied opening Naga keypad event node"
+        return
+
+      try:
+        ui = UInput(cap, name="OpenChroma Virtual Chord Keyboard", version=0x1)
+      except OSError as err:
+        self.last_error = f"/dev/uinput unavailable ({err})"
+        logger.warning(
+            "Cannot open /dev/uinput for multi-key chords: %s. "
+            "Ensure uinput module is loaded and udev grants plugdev access.",
+            err,
+        )
+        return
+
+      fd_to_dev = {dev.fd: dev for dev in devices}
+      watch_fds = [*fd_to_dev.keys(), stop_fd]
+      logger.info(
+          "Hybrid ChordEngine active on %d Naga keypad node(s) (%d chord(s)).",
+          len(devices),
+          len(chord_map),
+      )
+
+      while True:
+        rlist, _, _ = select.select(watch_fds, [], [])
+        if stop_fd in rlist:
+          break
+
+        for ready_fd in rlist:
+          dev = fd_to_dev.get(ready_fd)
+          if dev is None:
+            continue
+          try:
+            for event in dev.read():
+              if event.type != e.EV_KEY or event.value == 2:
+                continue
+
+              combo = chord_map.get(event.code)
+              if not combo:
+                continue
+
+              if event.value == 1:
+                for code in combo:
+                  ui.write(e.EV_KEY, code, 1)
+                ui.syn()
+              elif event.value == 0:
+                for code in reversed(combo):
+                  ui.write(e.EV_KEY, code, 0)
+                ui.syn()
+          except OSError:
+            # Handle device disconnect/re-enumeration cleanly without spinning
+            if ready_fd in watch_fds:
+              watch_fds.remove(ready_fd)
+            fd_to_dev.pop(ready_fd, None)
+            if not fd_to_dev:
+              return
+    finally:
+      if ui is not None:
+        try:
+          ui.close()
+        except OSError:
+          pass
+      for dev in devices:
+        try:
+          dev.close()
+        except OSError:
+          pass
+      logger.info("Hybrid ChordEngine stopped and /dev/uinput closed.")
+
+
+class HwdbRemapper:
+  """Applies per-profile Razer Naga side-button mappings via hybrid hwdb + ChordEngine.
+
+  - Single-key buttons map 100% inside kernel udev hwdb (0 ms latency, anti-cheat safe).
+  - Multi-key chords (e.g., Ctrl+6, Shift+7) map to neutral F13-F24 hwdb triggers
+    and are translated on-demand by FastChordEngine.
+  - When a profile has no multi-key chords, /dev/uinput is closed completely.
   """
 
   NAGA_SCANCODES = {
@@ -599,7 +843,16 @@ class HwdbRemapper:
       "10": "70027",
       "11": "7002d",
       "12": "7002e",
+      "Top_M": "90003",
+      "Side": "90004",
+      "Extra": "90005",
   }
+
+  # Trigger keys assigned in hwdb for buttons carrying multi-key chords
+  CHORD_TRIGGER_NAMES = (
+      "f13", "f14", "f15", "f16", "f17", "f18",
+      "f19", "f20", "f21", "f22", "f23", "f24",
+  )
 
   NAGA_PRODUCT_IDS = {
       "trinity": ("0067",),
@@ -637,6 +890,9 @@ class HwdbRemapper:
       "0": "0",
       "-": "minus",
       "=": "equal",
+      "`": "grave",
+      "~": "grave",
+      "grave": "grave",
       "slash": "slash",
       "/": "slash",
       "kp_divide": "kpslash",
@@ -662,8 +918,14 @@ class HwdbRemapper:
       "forward": "btn_extra",
       "ctrl": "leftctrl",
       "control": "leftctrl",
+      "rctrl": "rightctrl",
+      "right ctrl": "rightctrl",
       "shift": "leftshift",
+      "rshift": "rightshift",
+      "right shift": "rightshift",
       "alt": "leftalt",
+      "ralt": "rightalt",
+      "right alt": "rightalt",
       "space": "space",
       "tab": "tab",
       "enter": "enter",
@@ -672,12 +934,46 @@ class HwdbRemapper:
       "backspace": "backspace",
   }
 
+  HWDB_TO_ECODE_NAME = {
+      "minus": "KEY_MINUS",
+      "equal": "KEY_EQUAL",
+      "grave": "KEY_GRAVE",
+      "slash": "KEY_SLASH",
+      "kpslash": "KEY_KPSLASH",
+      "kpasterisk": "KEY_KPASTERISK",
+      "kpminus": "KEY_KPMINUS",
+      "kpplus": "KEY_KPPLUS",
+      "kpenter": "KEY_KPENTER",
+      "kpdot": "KEY_KPDOT",
+      "leftctrl": "KEY_LEFTCTRL",
+      "rightctrl": "KEY_RIGHTCTRL",
+      "leftshift": "KEY_LEFTSHIFT",
+      "rightshift": "KEY_RIGHTSHIFT",
+      "leftalt": "KEY_LEFTALT",
+      "rightalt": "KEY_RIGHTALT",
+      "space": "KEY_SPACE",
+      "tab": "KEY_TAB",
+      "enter": "KEY_ENTER",
+      "esc": "KEY_ESC",
+      "backspace": "KEY_BACKSPACE",
+      "btn_left": "BTN_LEFT",
+      "btn_right": "BTN_RIGHT",
+      "btn_middle": "BTN_MIDDLE",
+      "btn_side": "BTN_SIDE",
+      "btn_extra": "BTN_EXTRA",
+  }
+
   def __init__(self, razer_backend=None):
     self.razer = razer_backend
     self.stage_path = f"/run/user/{os.getuid()}/openchroma-naga.hwdb"
     self.helper_bin = "/usr/local/bin/openchroma-apply-hwdb"
     self._last_written_content = None
     self._lock = threading.Lock()
+    self.chord_engine = FastChordEngine()
+    self.active_mode = "hardware"  # "hardware" | "hybrid"
+
+  def shutdown(self):
+    self.chord_engine.stop()
 
   def _resolve_naga_pids(self) -> tuple[str, ...]:
     """Detects the connected Naga USB PID from OpenRazer/sysfs, falling back to all Naga PIDs."""
@@ -700,15 +996,13 @@ class HwdbRemapper:
 
     return self.ALL_NAGA_PIDS
 
-  def _translate_action(self, action_str: str):
-    if not action_str or not str(action_str).strip():
+  def _translate_single_key(self, token: str) -> Optional[str]:
+    cleaned = str(token).strip().lower()
+    if not cleaned:
       return None
-    cleaned = str(action_str).strip().lower()
-    if "+" in cleaned:
-      cleaned = cleaned.split("+")[-1].strip()
     if cleaned in self.KEY_TO_HWDB:
       return self.KEY_TO_HWDB[cleaned]
-    if len(cleaned) == 1 and cleaned.isalpha():
+    if len(cleaned) == 1 and cleaned.isalnum():
       return cleaned
     if cleaned.startswith("f") and cleaned[1:].isdigit():
       num = int(cleaned[1:])
@@ -716,21 +1010,98 @@ class HwdbRemapper:
         return f"f{num}"
     return None
 
-  def build_hwdb_content(self, bindings: dict) -> str:
+  def _hwdb_key_to_ecode(self, hwdb_key: str) -> Optional[int]:
+    if not HAS_EVDEV or not hwdb_key:
+      return None
+    ecode_name = self.HWDB_TO_ECODE_NAME.get(hwdb_key)
+    if not ecode_name:
+      ecode_name = f"KEY_{hwdb_key.upper()}"
+    return getattr(e, ecode_name, None)
+
+  DIRECT_MOUSE_CHORD_CODES = {
+      "Top_M": e.BTN_MIDDLE if HAS_EVDEV else 274,
+  }
+
+  def _parse_action_ecodes(self, action_str: str) -> Optional[list[int]]:
+    """Parses 1 or more keys (e.g. 'F5' or 'Ctrl+=') into evdev keycodes."""
+    if not HAS_EVDEV or not str(action_str).strip():
+      return None
+    parts = [p.strip() for p in str(action_str).split("+") if p.strip()]
+    if not parts:
+      return None
+    codes = []
+    for part in parts:
+      hwdb_key = self._translate_single_key(part)
+      code = self._hwdb_key_to_ecode(hwdb_key) if hwdb_key else None
+      if code is None:
+        return None
+      if code not in codes:
+        codes.append(code)
+    return codes if codes else None
+
+  def _partition_bindings(self, bindings: dict) -> tuple[dict[str, str], dict[int, list[int]]]:
+    """Splits profile bindings into hwdb key map and evdev->uinput action map."""
+    hwdb_map: dict[str, str] = {}
+    chord_map: dict[int, list[int]] = {}
+    trigger_idx = 0
+
+    for btn_num in self.NAGA_SCANCODES:
+      raw_action = (bindings or {}).get(btn_num, "")
+      if not raw_action or not str(raw_action).strip():
+        continue
+
+      # Top_M (middle click) routes any single key or combo directly via FastChordEngine
+      if btn_num in self.DIRECT_MOUSE_CHORD_CODES:
+        if str(raw_action).strip().lower() == "middle click":
+          continue
+        ecodes = self._parse_action_ecodes(raw_action)
+        if ecodes:
+          chord_map[self.DIRECT_MOUSE_CHORD_CODES[btn_num]] = ecodes
+        continue
+
+      if "+" in str(raw_action):
+        chord_codes = self._parse_action_ecodes(raw_action)
+        if chord_codes and len(chord_codes) >= 2 and trigger_idx < len(self.CHORD_TRIGGER_NAMES):
+          trigger_hwdb = self.CHORD_TRIGGER_NAMES[trigger_idx]
+          trigger_idx += 1
+          hwdb_map[btn_num] = trigger_hwdb
+          trigger_ecode = self._hwdb_key_to_ecode(trigger_hwdb)
+          if trigger_ecode is not None:
+            chord_map[trigger_ecode] = chord_codes
+      else:
+        single_key = self._translate_single_key(raw_action)
+        if single_key:
+          hwdb_map[btn_num] = single_key
+
+    return hwdb_map, chord_map
+
+  def build_hwdb_content_from_map(self, hwdb_map: dict[str, str]) -> str:
     pids = self._resolve_naga_pids()
     lines = []
     for pid in pids:
       lines.append(f"evdev:input:b0003v1532p{pid}*")
       lines.append(f"evdev:input:b0005v1532p{pid}*")
       for btn_num, scancode in self.NAGA_SCANCODES.items():
-        target_action = bindings.get(btn_num, "")
-        hwdb_key = self._translate_action(target_action)
+        hwdb_key = hwdb_map.get(btn_num)
         if hwdb_key:
           lines.append(f" KEYBOARD_KEY_{scancode}={hwdb_key}")
     return "\n".join(lines) + "\n"
 
+  def build_hwdb_content(self, bindings: dict) -> str:
+    hwdb_map, _ = self._partition_bindings(bindings or {})
+    return self.build_hwdb_content_from_map(hwdb_map)
+
   def apply_bindings(self, bindings: dict):
-    content = self.build_hwdb_content(bindings or {})
+    hwdb_map, chord_map = self._partition_bindings(bindings or {})
+    content = self.build_hwdb_content_from_map(hwdb_map)
+
+    if chord_map:
+      self.active_mode = "hybrid"
+      self.chord_engine.start(chord_map)
+    else:
+      self.active_mode = "hardware"
+      self.chord_engine.stop()
+
     if content == self._last_written_content:
       return
     threading.Thread(
@@ -753,7 +1124,7 @@ class HwdbRemapper:
         )
         if res.returncode == 0:
           self._last_written_content = content
-          logger.info("Applied Naga udev hwdb profile mapping.")
+          logger.info("Applied Naga udev hwdb profile mapping (%s mode).", self.active_mode)
         else:
           logger.warning(
               f"openchroma-apply-hwdb returned {res.returncode}: {res.stderr.strip()}"
@@ -1532,6 +1903,11 @@ class KeyboardEditorDialog(QDialog):
       else:
         main_app.save_to_disk()
 
+      if hasattr(main_app, "govee_tab") and condensed_buffer:
+        from collections import Counter
+        dom_rgb = Counter(tuple(rgb) for rgb in condensed_buffer.values()).most_common(1)[0][0]
+        main_app.govee_tab.on_profile_color_changed(*dom_rgb)
+
     QMessageBox.information(
         self,
         "Success",
@@ -1667,6 +2043,284 @@ class RazerGenieKeyboardWidget(QWidget):
   def update_target(self, target):
     pass
 
+# ==============================================================================
+# [06B] GOVEE LAN AMBIENT LIGHTING MODULE
+# ==============================================================================
+
+class GoveeLANController(QObject):
+  devices_discovered = pyqtSignal(list)
+  status_updated = pyqtSignal(str)
+
+  MULTICAST_IP = "239.255.255.250"
+  DISCOVERY_PORT = 4001
+  LISTEN_PORT = 4002
+  CONTROL_PORT = 4003
+
+  def __init__(self, parent=None):
+    super().__init__(parent)
+    self.devices: dict[str, dict] = {}
+
+  def discover_devices(self, timeout_sec: float = 2.0):
+    def _scan():
+      self.status_updated.emit("Scanning LAN for Govee devices...")
+      found = {}
+      sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+      sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      sock.settimeout(0.4)
+      try:
+        sock.bind(("", self.LISTEN_PORT))
+        msg = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode("utf-8")
+        sock.sendto(msg, (self.MULTICAST_IP, self.DISCOVERY_PORT))
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+          try:
+            raw, addr = sock.recvfrom(4096)
+            payload = json.loads(raw.decode("utf-8", errors="ignore"))
+            data = payload.get("msg", {}).get("data", {})
+            ip = data.get("ip") or addr[0]
+            dev_id = data.get("device") or ip
+            sku = data.get("sku", "Govee LAN Device")
+            found[dev_id] = {
+                "id": dev_id,
+                "ip": ip,
+                "sku": sku,
+                "name": self.devices.get(dev_id, {}).get("name", f"{sku} ({ip})"),
+                "enabled": self.devices.get(dev_id, {}).get("enabled", True),
+            }
+          except socket.timeout:
+            continue
+      except Exception as exc:
+        self.status_updated.emit(f"Govee scan error: {exc}")
+      finally:
+        sock.close()
+
+      self.devices.update(found)
+      self.devices_discovered.emit(list(self.devices.values()))
+      self.status_updated.emit(
+          f"Found {len(self.devices)} Govee device(s)."
+          if self.devices
+          else "No Govee LAN devices responded (check LAN Control in Govee Home app)."
+      )
+
+    threading.Thread(target=_scan, daemon=True).start()
+
+  def _send_udp(self, ip: str, payload: dict):
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.sendto(json.dumps(payload).encode("utf-8"), (ip, self.CONTROL_PORT))
+    except Exception as exc:
+      logger.debug("Govee UDP send to %s failed: %s", ip, exc)
+
+  def set_power(self, ip: str, on: bool):
+    self._send_udp(ip, {"msg": {"cmd": "turn", "data": {"value": 1 if on else 0}}})
+
+  def set_brightness(self, ip: str, pct: int):
+    val = max(1, min(100, int(pct)))
+    self._send_udp(ip, {"msg": {"cmd": "brightness", "data": {"value": val}}})
+
+  def set_color(self, ip: str, r: int, g: int, b: int):
+    self._send_udp(
+        ip,
+        {
+            "msg": {
+                "cmd": "colorwc",
+                "data": {
+                    "color": {"r": int(r), "g": int(g), "b": int(b)},
+                    "colorTemInKelvin": 0,
+                },
+            }
+        },
+    )
+
+  def set_all_color(self, r: int, g: int, b: int):
+    for dev in self.devices.values():
+      if dev.get("enabled", True):
+        self.set_color(dev["ip"], r, g, b)
+
+
+class GoveeRoomWidget(QWidget):
+  def __init__(self, controller: GoveeLANController, parent=None):
+    super().__init__(parent)
+    self.ctrl = controller
+    self.sync_with_profile = True
+    self.current_color = QColor(0, 255, 0)
+    self._build_ui()
+    self.ctrl.devices_discovered.connect(self._rebuild_device_cards)
+    self.ctrl.status_updated.connect(self.status_lbl.setText)
+    QTimer.singleShot(400, self.ctrl.discover_devices)
+
+  def _build_ui(self):
+    root = QVBoxLayout(self)
+    root.setContentsMargins(6, 6, 6, 6)
+    root.setSpacing(10)
+
+    top_bar = QHBoxLayout()
+    scan_btn = QPushButton("Scan LAN Devices")
+    scan_btn.clicked.connect(lambda: self.ctrl.discover_devices())
+    top_bar.addWidget(scan_btn)
+
+    self.sync_chk = QCheckBox("Mirror Active Razer Profile Color")
+    self.sync_chk.setChecked(self.sync_with_profile)
+    self.sync_chk.toggled.connect(self._on_sync_toggled)
+    top_bar.addWidget(self.sync_chk)
+
+    top_bar.addStretch()
+    self.status_lbl = QLabel("Ready to scan Govee LAN devices.")
+    self.status_lbl.setStyleSheet("color: #00ff66; font-size: 11px;")
+    top_bar.addWidget(self.status_lbl)
+    root.addLayout(top_bar)
+
+    body = QHBoxLayout()
+    body.setSpacing(14)
+
+    # Left: Discovered bulbs & strips list
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setStyleSheet("border: 1px solid #333333; border-radius: 6px; background: #141414;")
+    self.list_host = QWidget()
+    self.list_layout = QVBoxLayout(self.list_host)
+    self.list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+    self.list_layout.setSpacing(8)
+    scroll.setWidget(self.list_host)
+    body.addWidget(scroll, stretch=1)
+
+    # Right: Room color & brightness controls
+    right_panel = QFrame()
+    right_panel.setObjectName("CardFrame")
+    rp_layout = QVBoxLayout(right_panel)
+    rp_layout.addWidget(QLabel("<b>ROOM AMBIENT COLOR</b>"))
+
+    self.spectrum = GamutSpectrumWidget()
+    self.spectrum.setFixedHeight(110)
+    self.spectrum.colorSelected.connect(self._on_color_picked)
+    rp_layout.addWidget(self.spectrum)
+
+    self.bright_lbl = QLabel("Room Brightness: <b>100%</b>")
+    rp_layout.addWidget(self.bright_lbl)
+    self.bright_slider = QSlider(Qt.Orientation.Horizontal)
+    self.bright_slider.setRange(1, 100)
+    self.bright_slider.setValue(100)
+    self.bright_slider.valueChanged.connect(self._on_brightness_changed)
+    rp_layout.addWidget(self.bright_slider)
+
+    pwr_row = QHBoxLayout()
+    on_btn = QPushButton("All On")
+    on_btn.clicked.connect(lambda: self._set_all_power(True))
+    off_btn = QPushButton("All Off")
+    off_btn.clicked.connect(lambda: self._set_all_power(False))
+    pwr_row.addWidget(on_btn)
+    pwr_row.addWidget(off_btn)
+    rp_layout.addLayout(pwr_row)
+    rp_layout.addStretch()
+
+    body.addWidget(right_panel, stretch=1)
+    root.addLayout(body)
+
+  def _rebuild_device_cards(self, devices: list):
+    while self.list_layout.count():
+      item = self.list_layout.takeAt(0)
+      if item.widget():
+        item.widget().deleteLater()
+
+    for dev in devices:
+      row = QFrame()
+      row.setStyleSheet("background: #1e1e1e; border: 1px solid #333333; border-radius: 4px;")
+      row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+      row.customContextMenuRequested.connect(
+          lambda pos, r=row, d=dev: self._show_device_context_menu(r, pos, d)
+      )
+      rl = QHBoxLayout(row)
+      rl.setContentsMargins(8, 6, 8, 6)
+
+      chk = QCheckBox(dev.get("name", dev["ip"]))
+      chk.setChecked(dev.get("enabled", True))
+      chk.toggled.connect(lambda state, d=dev: self._toggle_device_enabled(d, state))
+      rl.addWidget(chk)
+      rl.addStretch()
+
+      ip_lbl = QLabel(dev["ip"])
+      ip_lbl.setStyleSheet("color: #888888; font-size: 11px;")
+      rl.addWidget(ip_lbl)
+      self.list_layout.addWidget(row)
+
+    if devices:
+      saved_val = int(self.bright_slider.value())
+      for dev in devices:
+        if dev.get("enabled", True):
+          self.ctrl.set_brightness(dev["ip"], saved_val)
+      if self.sync_with_profile:
+        self.ctrl.set_all_color(
+            self.current_color.red(),
+            self.current_color.green(),
+            self.current_color.blue(),
+        )
+
+  def _show_device_context_menu(self, row: QFrame, pos: QPoint, dev: dict):
+    menu = QMenu(self)
+    rename_action = QAction("Rename", self)
+    rename_action.triggered.connect(lambda: self._rename_device(dev))
+    menu.addAction(rename_action)
+    menu.exec(row.mapToGlobal(pos))
+
+  def _toggle_device_enabled(self, dev: dict, state: bool):
+    dev["enabled"] = state
+    self._persist_govee_devices()
+
+  def _on_sync_toggled(self, state: bool):
+    self.sync_with_profile = bool(state)
+    main_app = self.window()
+    if not (main_app and hasattr(main_app, "_get_default_profile_dict")):
+      main_app = next(
+          (w for w in QApplication.topLevelWidgets() if hasattr(w, "_get_default_profile_dict")),
+          None,
+      )
+    if main_app:
+      default_prof = main_app._get_default_profile_dict()
+      default_prof["govee_sync_profile"] = self.sync_with_profile
+      if hasattr(main_app, "save_profiles_to_disk_silent"):
+        main_app.save_profiles_to_disk_silent()
+
+  def _rename_device(self, dev: dict):
+    current_name = dev.get("name", dev["ip"])
+    new_name, ok = QInputDialog.getText(
+        self, "Rename Govee Device", "Enter a custom name:", text=current_name
+    )
+    if ok and new_name.strip():
+      dev["name"] = new_name.strip()
+      self._persist_govee_devices()
+      self._rebuild_device_cards(list(self.ctrl.devices.values()))
+
+  def _persist_govee_devices(self):
+    main_app = self.window()
+    if main_app and hasattr(main_app, "_get_default_profile_dict"):
+      default_prof = main_app._get_default_profile_dict()
+      default_prof["govee_devices"] = dict(self.ctrl.devices)
+      if hasattr(main_app, "save_profiles_to_disk_silent"):
+        main_app.save_profiles_to_disk_silent()
+
+  def _on_color_picked(self, col: QColor):
+    self.current_color = col
+    self.ctrl.set_all_color(col.red(), col.green(), col.blue())
+
+  def _on_brightness_changed(self, val: int):
+    self.bright_lbl.setText(f"Room Brightness: <b>{val}%</b>")
+    for dev in self.ctrl.devices.values():
+      if dev.get("enabled", True):
+        self.ctrl.set_brightness(dev["ip"], val)
+
+    main_app = self.window()
+    if main_app and hasattr(main_app, "_get_default_profile_dict"):
+      main_app._get_default_profile_dict()["govee_brightness"] = int(val)
+
+  def _set_all_power(self, on: bool):
+    for dev in self.ctrl.devices.values():
+      if dev.get("enabled", True):
+        self.ctrl.set_power(dev["ip"], on)
+
+  def on_profile_color_changed(self, r: int, g: int, b: int):
+    self.current_color = QColor(r, g, b)
+    if self.sync_with_profile:
+      self.ctrl.set_all_color(r, g, b)
 
 # ==============================================================================
 # [07] MAIN APPLICATION CONTROLLER (NagaSynapseApp)
@@ -1822,6 +2476,7 @@ class NagaSynapseApp(QWidget):
     if hasattr(self, "hwdb_remapper"):
       self.hwdb_remapper._last_written_content = None
       self.hwdb_remapper.apply_bindings(self.get_active_bindings())
+      self._update_remap_mode_badge()
 
     self.apply_startup_lighting_buffers()
 
@@ -1839,6 +2494,8 @@ class NagaSynapseApp(QWidget):
   def closeEvent(self, event):
     logger.info("Initiating clean shutdown for OpenChroma...")
     self.shutdown_event.set()
+    if hasattr(self, "hwdb_remapper"):
+      self.hwdb_remapper.shutdown()
     if hasattr(self.razer, "stop_rgb_server"):
       self.razer.stop_rgb_server()
     event.accept()
@@ -2064,6 +2721,11 @@ class NagaSynapseApp(QWidget):
         base = profile_name.lower().replace(" ", "")
         profile_data["aliases"] = [base + ".exe", base, profile_name.lower()]
 
+      if hasattr(self, "govee_tab"):
+        self._get_default_profile_dict()["govee_brightness"] = int(
+          self.govee_tab.bright_slider.value()
+      )
+
     os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
     payload = json.dumps(self.profiles, indent=4, default=str)
     tmp_file = PROFILE_FILE + ".tmp"
@@ -2076,6 +2738,7 @@ class NagaSynapseApp(QWidget):
     self.update_button_visuals()
     self.update_tray_profile_menu()
     self.hwdb_remapper.apply_bindings(self.get_active_bindings())
+    self._update_remap_mode_badge()
     if (
         self.current_target == "mouse"
         and hasattr(self, "active_paint_widget")
@@ -2123,6 +2786,7 @@ class NagaSynapseApp(QWidget):
     self.mouse_func_combo.blockSignals(False)
     self.update_button_visuals()
     self.hwdb_remapper.apply_bindings(self.get_active_bindings())
+    self._update_remap_mode_badge()
 
     prof_data = self.profiles.get(profile_name, {})
     if isinstance(prof_data, dict):
@@ -2290,6 +2954,50 @@ class NagaSynapseApp(QWidget):
             and self.current_target == "mouse"
         ):
           self.effect_combo.setEnabled(True)
+
+    if hasattr(self, "govee_tab"):
+      default_green = QColor(0, 255, 0)
+      picked_col = None
+
+      # 1. If keyboard is in Custom Lighting mode, grab the dominant color from its saved matrix
+      if isinstance(kb_buffer, dict) and kb_buffer:
+        from collections import Counter
+        rgb_counts = Counter(
+            tuple(int(c) for c in rgb)
+            for rgb in kb_buffer.values()
+            if isinstance(rgb, (list, tuple)) and len(rgb) == 3
+        )
+        if rgb_counts:
+          dominant_rgb = rgb_counts.most_common(1)[0][0]
+          picked_col = QColor(*dominant_rgb)
+
+      # 2. Otherwise check saved lighting_states for devices NOT in Custom Lighting mode
+      if picked_col is None and isinstance(prof_data, dict) and isinstance(prof_data.get("lighting_states"), dict):
+        for tgt in ("keyboard", "mouse", "mousepad"):
+          st_dict = prof_data["lighting_states"].get(tgt, {})
+          if st_dict.get("effect") == "Custom Lighting":
+            continue
+          raw_hex = st_dict.get("color")
+          if isinstance(raw_hex, str) and QColor(raw_hex).isValid():
+            candidate = QColor(raw_hex)
+            if candidate != default_green:
+              picked_col = candidate
+              break
+
+      # 3. Fallback: check custom mouse zone buffer
+      if picked_col is None and isinstance(mouse_buffer, list) and len(mouse_buffer) == 3:
+        for zone_rgb in mouse_buffer:
+          if list(zone_rgb) != [0, 255, 0]:
+            picked_col = QColor(*zone_rgb)
+            break
+
+      # 4. Final fallback: active target's preset color
+      if picked_col is None:
+        picked_col = self.device_states.get(self.current_target, {}).get("color", default_green)
+
+      self.govee_tab.on_profile_color_changed(
+          picked_col.red(), picked_col.green(), picked_col.blue()
+      )
 
   def create_profile(self):
     text, ok = QInputDialog.getText(self, "New Profile", "Enter name:")
@@ -2678,6 +3386,25 @@ class NagaSynapseApp(QWidget):
   # [07.4] Main UI Construction, System Tray & Autostart
   # ----------------------------------------------------------------------------
 
+  def _update_remap_mode_badge(self):
+    if not hasattr(self, "remap_mode_badge"):
+      return
+    if hasattr(self, "hwdb_remapper") and self.hwdb_remapper.active_mode == "hybrid":
+      err = self.hwdb_remapper.chord_engine.last_error
+      if err:
+        self.remap_mode_badge.setText(f"Hybrid Mode Warning: {err}")
+        self.remap_mode_badge.setStyleSheet("color: #ffaa00; font-size: 11px;")
+      else:
+        self.remap_mode_badge.setText(
+            "Hybrid Mode (hwdb + Chord Engine) — Multi-Key Chords Active"
+        )
+        self.remap_mode_badge.setStyleSheet("color: #00ccff; font-size: 11px;")
+    else:
+      self.remap_mode_badge.setText(
+          "Hardware Mode (udev hwdb) — 0 ms Latency & Anti-Cheat Safe"
+      )
+      self.remap_mode_badge.setStyleSheet("color: #00ff66; font-size: 11px;")
+
   def initUI(self):
     self.setWindowTitle(f"OpenChroma Controls (Universal - {__version__})")
 
@@ -2863,12 +3590,19 @@ class NagaSynapseApp(QWidget):
     right_card_layout.addWidget(self.target_label)
 
     self.key_input = QLineEdit()
-    self.key_input.setPlaceholderText("Record a macro or type keybind...")
+    self.key_input.setPlaceholderText("Record a key/chord or type keybind...")
     right_card_layout.addWidget(self.key_input)
 
     self.record_btn = QPushButton("Record Keyboard Function")
     self.record_btn.clicked.connect(self.toggle_key_recording)
     right_card_layout.addWidget(self.record_btn)
+
+    self.remap_mode_badge = QLabel(
+        "Hardware Mode (udev hwdb) — 0 ms Latency & Anti-Cheat Safe"
+    )
+    self.remap_mode_badge.setWordWrap(True)
+    self.remap_mode_badge.setStyleSheet("color: #00ff66; font-size: 11px;")
+    right_card_layout.addWidget(self.remap_mode_badge)
 
     right_card_layout.addSpacing(10)
     right_card_layout.addWidget(
@@ -3049,10 +3783,10 @@ class NagaSynapseApp(QWidget):
   def select_profile_from_tray(self, profile_name):
     self.sync_all_profile_dropdowns(profile_name)
     self.change_profile(0)
-    if prof_name != "Default Profile":
-        QTimer.singleShot(
-            3000, lambda p=prof_name: self.learn_current_window_for_profile(p)
-        )
+    if profile_name != "Default Profile":
+      QTimer.singleShot(
+          3000, lambda p=profile_name: self.learn_current_window_for_profile(p)
+      )
 
   def handle_tray_activation(self, reason):
     if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -3396,7 +4130,6 @@ X-GNOME-Autostart-enabled=true
       scancode = event.nativeScanCode()
 
       combo_parts = []
-
       if (
           modifiers & Qt.KeyboardModifier.ControlModifier
           or key == Qt.Key.Key_Control
@@ -3414,23 +4147,14 @@ X-GNOME-Autostart-enabled=true
           Qt.Key.Key_Control,
           Qt.Key.Key_Shift,
           Qt.Key.Key_Alt,
+          Qt.Key.Key_Meta,
       )
 
-      if not is_modifier_key and not (
-          len(combo_parts) > 0 and key in (16777249, 16777248)
-      ):
+      if not is_modifier_key:
         is_numpad = bool(modifiers & Qt.KeyboardModifier.KeypadModifier)
         scancode_num_map = {
-            10: "1",
-            11: "2",
-            12: "3",
-            13: "4",
-            14: "5",
-            15: "6",
-            16: "7",
-            17: "8",
-            18: "9",
-            19: "0",
+            10: "1", 11: "2", 12: "3", 13: "4", 14: "5",
+            15: "6", 16: "7", 17: "8", 18: "9", 19: "0",
         }
         if scancode in scancode_num_map and not is_numpad:
           combo_parts.append(scancode_num_map[scancode])
@@ -3442,19 +4166,34 @@ X-GNOME-Autostart-enabled=true
           combo_parts.append(chr(key))
         elif Qt.Key.Key_F1 <= key <= Qt.Key.Key_F12:
           combo_parts.append(f"F{key - Qt.Key.Key_F1 + 1}")
+        elif key in (Qt.Key.Key_Equal, Qt.Key.Key_Plus):
+          combo_parts.append("=")
+        elif key == Qt.Key.Key_Minus:
+          combo_parts.append("-")
+        elif event.text() and event.text().isprintable():
+          combo_parts.append(event.text().upper())
         elif event.text():
           combo_parts.append(event.text().upper())
 
       final_parts = list(dict.fromkeys(combo_parts))
-      if final_parts:
+      # Keep the fuller combo if a modifier releases slightly before the non-modifier key
+      if len(final_parts) >= len(self.current_combo) or not is_modifier_key:
+        self.current_combo = final_parts
         self.key_input.setText("+".join(final_parts))
 
   def keyReleaseEvent(self, event):
     if self.is_recording and self.active_button_name:
       if event.isAutoRepeat():
         return
-      self.save_current_binding()
-      self.toggle_key_recording()
+      # Wait until all modifier keys are released before stopping recording
+      remaining_mods = event.modifiers() & (
+          Qt.KeyboardModifier.ControlModifier
+          | Qt.KeyboardModifier.ShiftModifier
+          | Qt.KeyboardModifier.AltModifier
+      )
+      if remaining_mods == Qt.KeyboardModifier.NoModifier:
+        self.save_current_binding()
+        self.toggle_key_recording()
 
   def toggle_key_recording(self):
     if not self.active_button_name:
@@ -4219,6 +4958,28 @@ X-GNOME-Autostart-enabled=true
 
     self.update_mode_button_styles("preset")
     self.on_device_subtab_changed(0)
+
+    # --- Add Govee Room Sub-Tab (Index 3) ---
+    self.govee_ctrl = GoveeLANController(self)
+    default_prof = self._get_default_profile_dict()
+    saved_govee = default_prof.get("govee_devices", {})
+    if isinstance(saved_govee, dict):
+      self.govee_ctrl.devices.update(saved_govee)
+    self.govee_tab = GoveeRoomWidget(self.govee_ctrl, parent=self)
+    saved_sync = bool(default_prof.get("govee_sync_profile", True))
+    self.govee_tab.sync_chk.blockSignals(True)
+    self.govee_tab.sync_chk.setChecked(saved_sync)
+    self.govee_tab.sync_chk.blockSignals(False)
+    self.govee_tab.sync_with_profile = saved_sync
+
+    saved_bright = max(1, min(100, int(default_prof.get("govee_brightness", 100))))
+    self.govee_tab.bright_slider.blockSignals(True)
+    self.govee_tab.bright_slider.setValue(saved_bright)
+    self.govee_tab.bright_slider.blockSignals(False)
+    self.govee_tab.bright_lbl.setText(f"Room Brightness: <b>{saved_bright}%</b>")
+
+    self.device_subtabs.addTab(self.govee_tab, "Govee Room")
+
     layout.addWidget(card)
     return tab
 
@@ -4271,6 +5032,8 @@ X-GNOME-Autostart-enabled=true
     )
 
   def on_device_subtab_changed(self, index):
+    if index == 3:
+      return
     targets = ("mouse", "keyboard", "mousepad")
     target = targets[index] if 0 <= index < len(targets) else "mouse"
     self.current_target = target
@@ -4704,6 +5467,9 @@ X-GNOME-Autostart-enabled=true
     self.hex_input.setText(col.name())
     self.hex_input.blockSignals(False)
     self.refresh_lighting_ui_from_state()
+  
+    if active_slot == 1 and hasattr(self, "govee_tab"):
+        self.govee_tab.on_profile_color_changed(col.red(), col.green(), col.blue())
 
   def on_spectrum_color_picked(self, col: QColor):
     self._apply_picked_color(col)

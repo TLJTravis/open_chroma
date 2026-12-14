@@ -1,8 +1,8 @@
 # OpenChroma Controls
 
-**OpenChroma Controls** is a free, lightweight desktop control center for Linux that brings Synapse-style RGB lighting, key remapping, DPI staging, and automatic per-app profile switching to your Razer peripherals—without bloated background suites, subscriptions, or online accounts.
+**OpenChroma Controls** is a free, lightweight desktop control center for Linux that brings Synapse-style RGB lighting, key remapping, DPI staging, and automatic per-app profile switching to your Razer peripherals—and local Govee smart room lighting—without bloated background suites, subscriptions, or online accounts.
 
-Built for both **X11** (Linux Mint / Cinnamon, XFCE, KDE) and **Wayland** (Ubuntu / GNOME) desktop environments, OpenChroma unifies your Razer mouse, keyboard, and mousemat into a single, intuitive interface.
+Built for both **X11** (Linux Mint / Cinnamon, XFCE, KDE) and **Wayland** (Ubuntu / GNOME) desktop environments, OpenChroma unifies your Razer mouse, keyboard, mousemat, and Govee LAN lights into a single, intuitive interface.
 
 > 📖 **New to OpenChroma?** Check out the **[Project Wiki](../../wiki)** for a plain-English overview, screenshots, and quick-start tips!
 
@@ -10,17 +10,26 @@ Built for both **X11** (Linux Mint / Cinnamon, XFCE, KDE) and **Wayland** (Ubunt
 
 ## ✨ Key Features
 
-* **Unified Multi-Device Control:** Manage your Razer **Mouse**, **Keyboard**, and **MouseMat** from one clean, tabbed window with live device rescanning.
+* **Unified Multi-Device & Room Control:** Manage your Razer **Mouse**, **Keyboard**, **MouseMat**, and **Govee LAN Smart Lights** from one clean, tabbed window with live device rescanning.
+* **Govee LAN Ambient Lighting Sync:** Discover local Govee bulbs and light strips over UDP LAN Control (no cloud account or API key required), assign custom nicknames via right-click, adjust room brightness, and automatically mirror your active Razer profile color across your room.
 * **Custom Chroma RGB Lighting & Animations:**
   * Interactive gamut color picker with 16 million colors, quick-preset swatches, and brightness controls.
-  * Built-in animated lighting modes including **Static**, **Breathing**, **Spectrum Cycle**, and **Chase** (with adjustable speed and clockwise/anticlockwise direction).
+  * Built-in animated lighting modes including **Static**, **Breathing**, **Two-Color Breathe**, **Spectrum Cycle**, **Wave**, **Chase** (with adjustable speed and clockwise/anticlockwise direction), **Bounce**, and **Cardinal Bloom**.
   * **Per-Key & Per-Zone Customization:** Paint individual keys on a 6x22 keyboard matrix canvas or customize independent mouse zones (Scroll Wheel, Logo, Keypad) and mousemat LED strips.
-* **Automatic App & Game Profile Switching:** Automatically switches your lighting, keybinds, macros, and DPI settings when you focus different games or applications (powered by `xdotool` on X11 and GNOME Shell DBus on Wayland).
+* **Automatic App & Game Profile Switching:** Automatically switches your lighting, keybinds, and DPI settings when you focus different games or applications (inspecting X11 window classes, `/proc` executables, `SteamAppId`, and GNOME Shell DBus on Wayland).
 * **Pre-Login Hardware Lighting:** Keeps your favorite colors active on your mouse and keyboard immediately at boot—before you even reach the desktop login screen.
-* **Driver-Level Side-Button & Macro Remapping:** Rebind extra MMO thumb buttons (such as the Razer Naga Trinity 2, 7, and 12-button side plates) to custom shortcuts or macros via kernel `udev` `hwdb` rules—no laggy virtual devices or exclusive input grabs required.
+* **Hybrid Driver-Level Side-Button Remapping:** Rebind extra MMO thumb buttons (supporting Naga Trinity, Naga V2 HyperSpeed/Pro, Naga Pro, Naga X, Left-Handed, and Hex V2) to single keys at 0 ms via kernel `udev` `hwdb`, or multi-key chords (such as `Ctrl+Shift+1`) via an on-demand `evdev`/`uinput` chord engine.
 * **Per-Profile DPI Staging & Non-Intrusive OSD:** Configure custom DPI stages with snap-to-preset sliders and a clean, non-focus-stealing on-screen display (OSD) notification when switching stages or profiles.
 * **Smart Game RGB Handoff:** Automatically pauses background RGB daemons after a game finishes loading (~9 seconds), preventing software conflicts while keeping your lighting intact.
 * **System Tray & Autostart Integration:** Minimize to the system tray for one-click profile switching, profile renaming, and seamless desktop startup via XDG autostart.
+
+---
+
+### ⚙️ Hybrid Hardware & Multi-Key Chord Remapping
+
+OpenChroma automatically chooses the lowest-latency backend for each profile:
+* **Hardware Mode (`udev` `hwdb`):** Single-key mappings (`1`–`0`, `F1`–`F24`, `Ctrl`, `Shift`, `Right Alt`, `Tab`, etc.) run 100% inside the Linux kernel input layer with 0 ms latency and full compatibility with kernel anti-cheat systems (such as XIGNCODE3 or Easy Anti-Cheat).
+* **Hybrid Mode (`hwdb` + On-Demand Chord Engine):** When a profile includes multi-key chords (such as `Ctrl+6` or `Shift+1`), OpenChroma maps those buttons to neutral `F13`–`F24` triggers and translates them via a passive, non-grabbing `evdev` -> `/dev/uinput` worker that tears down automatically whenever you switch back to a single-key profile.
 
 ---
 
@@ -54,7 +63,7 @@ sudo gpasswd -a $USER plugdev
 
 #### 3. Clone & Launch
 ```bash
-git clone https://github.com/YOUR_USERNAME/open_chroma.git
+git clone [https://github.com/TLJTravis/open_chroma.git](https://github.com/TLJTravis/open_chroma.git)
 cd open_chroma
 python3 main.py
 ```
@@ -63,9 +72,9 @@ python3 main.py
 
 ## 📁 Where Are My Profiles Saved?
 
-All of your custom lighting setups, button mappings, and app rules are saved locally in:
+All of your custom lighting setups, button mappings, learned app aliases, and Govee room device settings are saved locally (with automatic 3-slot `.bak` rotation) in:
 ```text
-~/.config/openchroma/
+~/.config/naga_profiles.json
 ```
 Updating or reinstalling OpenChroma will never overwrite your personal profiles.
 
@@ -75,9 +84,11 @@ Updating or reinstalling OpenChroma will never overwrite your personal profiles.
 
 * Built on top of the open-source **[OpenRazer](https://github.com/openrazer/openrazer)** drivers and daemon for Linux Razer hardware support.
 * Utilizes **[OpenRGB](https://openrgb.org/)** SDK capabilities for multi-zone and per-LED lighting control.
+* Supports local UDP LAN control for **[Govee](https://www.govee.com/)** smart lighting devices.
 
 ---
 
 ## 📄 License
 
 This project is open-source software. See the `LICENSE` file in this repository for full details.
+````[cite: 4]

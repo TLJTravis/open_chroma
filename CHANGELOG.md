@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.2.5] - Govee LAN Ambient Lighting & Hybrid Multi-Key Chord Remapping - 2026-12-14
+
+### Added
+- **Govee LAN Ambient Lighting Integration (`GoveeLANController` & `GoveeRoomWidget`):** Added a **Govee Room** subtab under **Lighting** for local UDP multicast discovery (`239.255.255.250:4001`) and direct LAN control (`UDP :4003`) of Govee smart bulbs and light strips with LAN Control enabled—requiring no cloud API keys or internet access.
+- **Per-Device Enable Toggles & Right-Click Custom Renaming:** Added individual device enable/disable checkboxes and a right-click **Rename** context menu on discovered Govee device cards, automatically persisting custom nicknames and enabled states to `~/.config/naga_profiles.json`.
+- **Active Razer Profile Color Mirroring:** Added a persistent **Mirror Active Razer Profile Color** toggle that syncs Govee room lighting with live spectrum/hex picks and profile switches, prioritizing dominant custom keyboard matrix colors (`Counter` most-common RGB) before falling back to preset device colors or mouse zone buffers.
+- **Room Brightness & Power Controls:** Added a **Room Brightness** slider (`1–100%`, persisted via **SAVE & APPLY**) alongside **All On** and **All Off** room power controls.
+- **Hybrid Multi-Key Chord Remapping (`FastChordEngine` + `HwdbRemapper`):** Extended Naga button remapping so single-key binds execute at 0 ms in kernel `udev` `hwdb` while multi-key chords (such as `Ctrl+6` or `Shift+7`) and `Top_M` wheel-click actions translate on-demand via passive `evdev` -> `/dev/uinput` with a live **Hardware / Hybrid Mode** status badge.
+
+### Fixed
+- **Active Window Process & Steam App ID Inspection:** Added `/proc/<pid>/cmdline` and `/proc/<pid>/environ` (`SteamAppId` / `SteamGameId`) inspection to `handle_auto_window_switch()` for more reliable Wine/Proton and Steam game profile detection and alias learning.
+---
+
 ## [1.2.2] Dynamic Multi-Model Razer Naga PID Detection - 2026-12-11
 
 ### Added
