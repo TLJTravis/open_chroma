@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.2.7] - 2026-12-16
+### Fixed
+- Replaced `f21`–`f23` in `HwdbRemapper.CHORD_TRIGGER_NAMES` with non-conflicting keys (`katakana`, `hiragana`, `henkan`) so mouse side buttons 10 and 11 no longer trigger Linux desktop touchpad toggle shortcuts.
+---
+
 ## [1.2.6] - 2026-12-16
 
 ### Added
