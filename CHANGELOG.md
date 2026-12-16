@@ -15,6 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.2.6] - 2026-12-16
+
+### Added
+- **Hold Lighting Toggle:** Added a profile-switching lock that preserves the active lighting preset across automatic window transitions.
+- **Instant Default Reversion:** Automatically reverts to `Default Profile` immediately when a matched application window loses focus.
+
+### Changed
+- **Zero-Stutter Profile Switching:** Kept `FastChordEngine`'s virtual `uinput` device persistent in memory and pinned Naga keypad hardware triggers to static `F13`–`F24` codes, eliminating `udevadm` device re-enumeration freezes during Alt-Tab transitions.
+- **Background Hardware RGB Flushes:** Moved USB/OpenRazer matrix and zone writes off the Qt main thread and tuned the window watcher interval to 500 ms.
+
+### Fixed
+- **Keyboard Custom Preview:** Fixed coordinate mapping in `_paint_keyboard` so custom per-key lighting previews render accurately.
+---
+
 ## [1.2.5] - Govee LAN Ambient Lighting & Hybrid Multi-Key Chord Remapping - 2026-12-14
 
 ### Added

@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.5
+# Version: 1.2.6
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -120,14 +120,17 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("OpenChroma-Universal")
 
-PROFILE_FILE = os.path.expanduser("~/.config/naga_profiles.json")
+CONFIG_DIR = os.path.expanduser("~/.config/openchroma")
+PROFILE_FILE = os.path.join(CONFIG_DIR, "profiles.json")
+LEGACY_PROFILE_FILE = os.path.expanduser("~/.config/naga_profiles.json")
+LIGHTING_FILE = os.path.expanduser("~/.config/openchroma/lighting_environments.json")
 RAZER_VENDOR_ID = 0x1532
 GAME_RGB_STOP_DELAY_SEC = 9.0
 CHASER_COUNTS = (1, 2, 4, 6, 8)
@@ -557,6 +560,242 @@ def build_keyboard_matrix_from_buffer(
   return [tuple(row) for row in matrix]
 
 
+def _is_valid_json_dict(path: str) -> bool:
+  if not os.path.exists(path) or os.path.getsize(path) == 0:
+    return False
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    return isinstance(data, dict) and len(data) > 0
+  except Exception:
+    return False
+
+
+def _rotate_json_backups(filepath: str, max_backups: int = 3) -> None:
+  """Rotates filepath -> .bak.1 -> .bak.2 -> .bak.3 if live file is valid."""
+  if not _is_valid_json_dict(filepath):
+    return
+  for slot in range(max_backups, 1, -1):
+    src = f"{filepath}.bak.{slot - 1}"
+    dst = f"{filepath}.bak.{slot}"
+    if os.path.exists(src):
+      os.replace(src, dst)
+  shutil.copy2(filepath, f"{filepath}.bak.1")
+
+
+def _atomic_write_json(filepath: str, payload_obj: dict) -> None:
+  os.makedirs(os.path.dirname(filepath), exist_ok=True)
+  payload = json.dumps(payload_obj, indent=4, default=str)
+  tmp_file = filepath + ".tmp"
+  with open(tmp_file, "w", encoding="utf-8") as f:
+    f.write(payload)
+  _rotate_json_backups(filepath)
+  os.replace(tmp_file, filepath)
+
+
+def _load_json_with_backups(filepath: str, max_backups: int = 3) -> Optional[dict]:
+  candidates = [filepath] + [
+      f"{filepath}.bak.{slot}" for slot in range(1, max_backups + 1)
+  ]
+  for path in candidates:
+    if not os.path.exists(path):
+      continue
+    try:
+      with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+      if isinstance(data, dict) and data:
+        if path != filepath:
+          logger.warning(
+              "Primary JSON file %s corrupt; auto-recovered from %s",
+              filepath,
+              path,
+          )
+          _atomic_write_json(filepath, data)
+        return data
+    except Exception as err:
+      logger.error(f"Failed to load JSON from {path}: {err}")
+  return None
+
+
+def _make_default_lighting_env() -> dict:
+  return {
+      "lighting_states": {
+          "mouse": {
+              "color": "#00ff00",
+              "color2": "#ff00ff",
+              "active_slot": 1,
+              "effect": "Static (Custom Color)",
+              "brightness": 100,
+              "breathe_min": 10,
+              "breathe_max": 100,
+              "breathe_speed": 2,
+          },
+          "keyboard": {
+              "color": "#00ff00",
+              "color2": "#ff00ff",
+              "color3": "#ffffff",
+              "active_slot": 1,
+              "effect": "Static (Custom Color)",
+              "brightness": 100,
+              "breathe_min": 10,
+              "breathe_max": 100,
+              "breathe_speed": 2,
+              "wave_angle": 90,
+          },
+          "mousepad": {
+              "color": QColor(*DEFAULT_MOUSEMAT_RGB).name(),
+              "color2": "#ffdc00",
+              "active_slot": 1,
+              "effect": "Chase",
+              "brightness": 100,
+              "speed": 15,
+              "chasers": 2,
+              "tail_fade": 60,
+              "chase_clockwise": False,
+          },
+      },
+      "matrix": {},
+      "govee": {
+          "sync_profile": True,
+          "brightness": 100,
+          "color": "#00ff00",
+      },
+  }
+
+
+class LightingEnvironmentManager:
+  """Manages decoupled lighting presets in lighting_environments.json."""
+
+  def __init__(self, filepath: str = LIGHTING_FILE):
+    self.filepath = filepath
+    loaded = _load_json_with_backups(self.filepath)
+    if loaded:
+      self.environments = loaded
+      self.migrated_from_empty = False
+    else:
+      self.environments = {"Default": _make_default_lighting_env()}
+      self.migrated_from_empty = True
+    self._ensure_default()
+
+  def _ensure_default(self) -> None:
+    if "Default" not in self.environments or not isinstance(
+        self.environments["Default"], dict
+    ):
+      self.environments["Default"] = _make_default_lighting_env()
+      self.persist()
+
+  def persist(self) -> None:
+    _atomic_write_json(self.filepath, self.environments)
+
+  def get_names(self) -> list[str]:
+    others = sorted(
+        (k for k in self.environments if k != "Default"), key=str.lower
+    )
+    return ["Default"] + others
+
+  def get(self, name: str) -> dict:
+    source = self.environments.get(name) or self.environments["Default"]
+    return json.loads(json.dumps(source, default=str))
+
+  def save(self, name: str, env_payload: dict) -> None:
+    self.environments[name] = json.loads(json.dumps(env_payload, default=str))
+    self.persist()
+
+  def save_as(self, new_name: str, env_payload: dict) -> str:
+    clean = new_name.strip()
+    if not clean:
+      raise ValueError("Preset name cannot be empty.")
+    if clean in self.environments:
+      raise ValueError(f"A lighting preset named '{clean}' already exists.")
+    self.environments[clean] = json.loads(json.dumps(env_payload, default=str))
+    self.persist()
+    return clean
+
+  def rename(
+      self, old_name: str, new_name: str, profiles_dict: Optional[dict] = None
+  ) -> bool:
+    clean = new_name.strip()
+    if old_name == "Default":
+      raise ValueError("The 'Default' lighting preset cannot be renamed.")
+    if old_name not in self.environments:
+      raise KeyError(f"Preset '{old_name}' not found.")
+    if not clean:
+      raise ValueError("New preset name cannot be empty.")
+    if clean in self.environments:
+      raise ValueError(f"A lighting preset named '{clean}' already exists.")
+
+    self.environments[clean] = self.environments.pop(old_name)
+    self.persist()
+
+    updated = False
+    if isinstance(profiles_dict, dict):
+      for prof in profiles_dict.values():
+        if isinstance(prof, dict) and prof.get("lighting_profile") == old_name:
+          prof["lighting_profile"] = clean
+          updated = True
+    return updated
+
+  def delete(self, name: str, profiles_dict: Optional[dict] = None) -> bool:
+    if name == "Default":
+      raise ValueError("The 'Default' lighting preset cannot be deleted.")
+    if name not in self.environments:
+      return False
+
+    del self.environments[name]
+    self.persist()
+
+    updated = False
+    if isinstance(profiles_dict, dict):
+      for prof in profiles_dict.values():
+        if isinstance(prof, dict) and prof.get("lighting_profile") == name:
+          prof["lighting_profile"] = "Default"
+          updated = True
+    return updated
+
+  def export_preset(self, name: str, export_path: str) -> None:
+    if name not in self.environments:
+      raise KeyError(f"Preset '{name}' not found.")
+    payload = {
+        "openchroma_lighting_preset": 1,
+        "name": name,
+        "environment": self.get(name),
+    }
+    with open(export_path, "w", encoding="utf-8") as f:
+      json.dump(payload, f, indent=4, default=str)
+
+  def import_preset(
+      self, import_path: str, override_name: Optional[str] = None
+  ) -> str:
+    with open(import_path, "r", encoding="utf-8") as f:
+      payload = json.load(f)
+    if not isinstance(payload, dict) or not isinstance(
+        payload.get("environment"), dict
+    ):
+      raise ValueError("Invalid OpenChroma lighting preset file.")
+
+    merged = _make_default_lighting_env()
+    env_in = payload["environment"]
+    for key in ("lighting_states", "matrix", "govee"):
+      if isinstance(env_in.get(key), dict):
+        merged[key].update(env_in[key])
+
+    target = (
+        override_name or payload.get("name") or "Imported Preset"
+    ).strip()
+    if target == "Default":
+      target = "Default (Imported)"
+
+    base = target
+    idx = 2
+    while target in self.environments:
+      target = f"{base} ({idx})"
+      idx += 1
+
+    self.environments[target] = merged
+    self.persist()
+    return target
+
+
 # ==============================================================================
 # [04] KERNEL DRIVER BINDING, HYBRID CHORD ENGINE & UDEV HWDB REMAPPER
 # ==============================================================================
@@ -653,9 +892,9 @@ class FastChordEngine:
 
   - Sleeps in kernel select() at 0.0% CPU until an F13-F24 trigger arrives.
   - Never calls dev.grab() and never opens pointer (EV_REL) nodes.
-  - Only creates /dev/uinput when the active profile contains '+' chords;
-    tears down /dev/uinput immediately when switching to single-key profiles.
-  - Works identically on X11 and Wayland.
+  - Keeps /dev/uinput persistent once created and swaps _chord_map in memory
+    so Alt-Tabbing between chord and single-key profiles never triggers X11/Wayland
+    input device re-enumeration stutter.
   """
 
   def __init__(self):
@@ -671,9 +910,12 @@ class FastChordEngine:
     return self._thread is not None and self._thread.is_alive()
 
   def start(self, chord_map: dict[int, list[int]]) -> bool:
-    """Starts the chord worker if chord_map is non-empty; otherwise stops it."""
-    if not chord_map:
-      self.stop()
+    """Updates active chord_map in memory; starts persistent worker on first chord use."""
+    new_map = {k: list(v) for k, v in chord_map.items()} if chord_map else {}
+
+    # Switching to a single-key profile: clear map in memory without tearing down /dev/uinput
+    if not new_map:
+      self._chord_map = {}
       self.last_error = ""
       return True
 
@@ -690,22 +932,23 @@ class FastChordEngine:
       logger.warning("No accessible Razer Naga keypad evdev nodes found.")
       return False
 
-    if (
-        self.is_running
-        and chord_map == self._chord_map
-        and keypad_paths == self._active_paths
-    ):
+    # Hot-swap chord map atomically if worker and keypad paths are already active
+    if self.is_running and keypad_paths == self._active_paths:
+      self._chord_map = new_map
+      self.last_error = ""
       return True
 
     self.stop()
-    self._chord_map = dict(chord_map)
+    self._chord_map = new_map
     self._active_paths = keypad_paths
     self.last_error = ""
 
-    self._stop_r, self._stop_w = os.pipe()
+    stop_r, stop_w = os.pipe()
+    self._stop_r = stop_r
+    self._stop_w = stop_w
     self._thread = threading.Thread(
         target=self._run,
-        args=(keypad_paths, dict(chord_map), self._stop_r),
+        args=(keypad_paths, stop_r, stop_w),
         name="OpenChromaChordEngine",
         daemon=True,
     )
@@ -713,21 +956,13 @@ class FastChordEngine:
     return True
 
   def stop(self) -> None:
-    """Immediately wakes select(), closes /dev/uinput, and destroys virtual device."""
+    """Wakes select() and shuts down the persistent /dev/uinput worker on app exit."""
     if self._stop_w is not None:
       try:
         os.write(self._stop_w, b"\x00")
       except OSError:
         pass
-    if self._thread is not None:
-      self._thread.join(timeout=0.5)
-      self._thread = None
-    for fd in (self._stop_r, self._stop_w):
-      if fd is not None:
-        try:
-          os.close(fd)
-        except OSError:
-          pass
+    self._thread = None
     self._stop_r = None
     self._stop_w = None
     self._chord_map = {}
@@ -736,11 +971,16 @@ class FastChordEngine:
   def _run(
       self,
       keypad_paths: tuple[str, ...],
-      chord_map: dict[int, list[int]],
-      stop_fd: int,
+      stop_r: int,
+      stop_w: int,
   ) -> None:
-    needed_keys = sorted({code for combo in chord_map.values() for code in combo})
-    cap = {e.EV_KEY: needed_keys}
+    # Register full standard keyboard key range once so any future profile chord works
+    # without recreating the virtual UInput device.
+    all_std_keys = [
+        code for code in range(1, 249)
+        if code not in (e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE)
+    ]
+    cap = {e.EV_KEY: all_std_keys}
 
     devices = []
     ui = None
@@ -767,28 +1007,28 @@ class FastChordEngine:
         return
 
       fd_to_dev = {dev.fd: dev for dev in devices}
-      watch_fds = [*fd_to_dev.keys(), stop_fd]
+      watch_fds = [*fd_to_dev.keys(), stop_r]
       logger.info(
-          "Hybrid ChordEngine active on %d Naga keypad node(s) (%d chord(s)).",
+          "Hybrid ChordEngine active on %d Naga keypad node(s).",
           len(devices),
-          len(chord_map),
       )
 
       while True:
         rlist, _, _ = select.select(watch_fds, [], [])
-        if stop_fd in rlist:
+        if stop_r in rlist:
           break
 
+        active_map = self._chord_map
         for ready_fd in rlist:
           dev = fd_to_dev.get(ready_fd)
           if dev is None:
             continue
           try:
             for event in dev.read():
-              if event.type != e.EV_KEY or event.value == 2:
+              if event.type != e.EV_KEY or event.value == 2 or not active_map:
                 continue
 
-              combo = chord_map.get(event.code)
+              combo = active_map.get(event.code)
               if not combo:
                 continue
 
@@ -801,7 +1041,6 @@ class FastChordEngine:
                   ui.write(e.EV_KEY, code, 0)
                 ui.syn()
           except OSError:
-            # Handle device disconnect/re-enumeration cleanly without spinning
             if ready_fd in watch_fds:
               watch_fds.remove(ready_fd)
             fd_to_dev.pop(ready_fd, None)
@@ -816,6 +1055,11 @@ class FastChordEngine:
       for dev in devices:
         try:
           dev.close()
+        except OSError:
+          pass
+      for fd in (stop_r, stop_w):
+        try:
+          os.close(fd)
         except OSError:
           pass
       logger.info("Hybrid ChordEngine stopped and /dev/uinput closed.")
@@ -1040,12 +1284,19 @@ class HwdbRemapper:
     return codes if codes else None
 
   def _partition_bindings(self, bindings: dict) -> tuple[dict[str, str], dict[int, list[int]]]:
-    """Splits profile bindings into hwdb key map and evdev->uinput action map."""
+    """Keeps hwdb static (f13-f24) and routes all single-key & chord remaps via FastChordEngine."""
     hwdb_map: dict[str, str] = {}
     chord_map: dict[int, list[int]] = {}
-    trigger_idx = 0
 
-    for btn_num in self.NAGA_SCANCODES:
+    # Always pin the 12 Naga keypad buttons to static f13-f24 triggers so hwdb never
+    # changes across profile switches (preventing udevadm trigger X11 frame stutter).
+    for idx, btn_num in enumerate(self.NAGA_SCANCODES):
+      if btn_num in self.DIRECT_MOUSE_CHORD_CODES:
+        continue
+      if idx < len(self.CHORD_TRIGGER_NAMES):
+        hwdb_map[btn_num] = self.CHORD_TRIGGER_NAMES[idx]
+
+    for idx, btn_num in enumerate(self.NAGA_SCANCODES):
       raw_action = (bindings or {}).get(btn_num, "")
       if not raw_action or not str(raw_action).strip():
         continue
@@ -1059,19 +1310,12 @@ class HwdbRemapper:
           chord_map[self.DIRECT_MOUSE_CHORD_CODES[btn_num]] = ecodes
         continue
 
-      if "+" in str(raw_action):
-        chord_codes = self._parse_action_ecodes(raw_action)
-        if chord_codes and len(chord_codes) >= 2 and trigger_idx < len(self.CHORD_TRIGGER_NAMES):
-          trigger_hwdb = self.CHORD_TRIGGER_NAMES[trigger_idx]
-          trigger_idx += 1
-          hwdb_map[btn_num] = trigger_hwdb
-          trigger_ecode = self._hwdb_key_to_ecode(trigger_hwdb)
-          if trigger_ecode is not None:
-            chord_map[trigger_ecode] = chord_codes
-      else:
-        single_key = self._translate_single_key(raw_action)
-        if single_key:
-          hwdb_map[btn_num] = single_key
+      if idx < len(self.CHORD_TRIGGER_NAMES):
+        trigger_hwdb = self.CHORD_TRIGGER_NAMES[idx]
+        trigger_ecode = self._hwdb_key_to_ecode(trigger_hwdb)
+        ecodes = self._parse_action_ecodes(raw_action)
+        if trigger_ecode is not None and ecodes:
+          chord_map[trigger_ecode] = ecodes
 
     return hwdb_map, chord_map
 
@@ -1100,7 +1344,7 @@ class HwdbRemapper:
       self.chord_engine.start(chord_map)
     else:
       self.active_mode = "hardware"
-      self.chord_engine.stop()
+      self.chord_engine.start({})
 
     if content == self._last_written_content:
       return
@@ -1878,40 +2122,44 @@ class KeyboardEditorDialog(QDialog):
       logger.error(f"Keyboard custom frame flush error: {e}")
 
   def save_and_close(self):
-    main_app = self.parent() or self.window()
-    target_profile = "Default Profile"
-    if main_app and hasattr(main_app, "get_active_profile_name"):
-      target_profile = main_app.get_active_profile_name()
+    main_app = self.parent()
+    if hasattr(main_app, "main_app"):
+      main_app = main_app.main_app
+    if not main_app:
+      main_app = self.window()
 
-    if (
-        main_app
-        and hasattr(main_app, "profiles")
-        and target_profile in main_app.profiles
-    ):
-      if "matrix" not in main_app.profiles[target_profile]:
-        main_app.profiles[target_profile]["matrix"] = {}
+    preset_name = (
+        main_app.get_active_lighting_preset_name()
+        if main_app and hasattr(main_app, "get_active_lighting_preset_name")
+        else "Default"
+    )
 
+    if main_app and hasattr(main_app, "lighting_mgr"):
+      env = main_app.lighting_mgr.get(preset_name)
+      env.setdefault("matrix", {})
       condensed_buffer = {
           k: rgb for k, rgb in self.color_buffer.items() if rgb != [0, 255, 0]
       }
-      main_app.profiles[target_profile]["matrix"]["keyboard"] = condensed_buffer
+      env["matrix"]["keyboard"] = condensed_buffer
+      main_app.lighting_mgr.save(preset_name, env)
 
-      if hasattr(main_app, "save_profiles"):
-        main_app.save_profiles()
-      elif hasattr(main_app, "save_config"):
-        main_app.save_config()
-      else:
-        main_app.save_to_disk()
+      if hasattr(main_app, "device_states") and "keyboard" in main_app.device_states:
+        main_app.device_states["keyboard"]["effect"] = (
+            "Custom Lighting" if condensed_buffer else "Static (Custom Color)"
+        )
 
       if hasattr(main_app, "govee_tab") and condensed_buffer:
         from collections import Counter
         dom_rgb = Counter(tuple(rgb) for rgb in condensed_buffer.values()).most_common(1)[0][0]
         main_app.govee_tab.on_profile_color_changed(*dom_rgb)
 
+      if hasattr(main_app, "refresh_scheme_preview_card"):
+        main_app.refresh_scheme_preview_card()
+
     QMessageBox.information(
         self,
         "Success",
-        f"Keyboard layout saved successfully to '{target_profile}'!",
+        f"Keyboard layout saved successfully to lighting preset '{preset_name}'!",
     )
     self.accept()
 
@@ -1968,6 +2216,8 @@ class RazerGenieKeyboardWidget(QWidget):
 
   def open_editor_dialog(self):
     main_app = self.window()
+    if hasattr(main_app, "main_app"):
+      main_app = main_app.main_app
     curr_prof = (
         main_app.get_active_profile_name() if main_app else "Default Profile"
     )
@@ -2144,6 +2394,7 @@ class GoveeRoomWidget(QWidget):
     self.ctrl = controller
     self.sync_with_profile = True
     self.current_color = QColor(0, 255, 0)
+
     self._build_ui()
     self.ctrl.devices_discovered.connect(self._rebuild_device_cards)
     self.ctrl.status_updated.connect(self.status_lbl.setText)
@@ -2266,19 +2517,19 @@ class GoveeRoomWidget(QWidget):
     dev["enabled"] = state
     self._persist_govee_devices()
 
-  def _on_sync_toggled(self, state: bool):
-    self.sync_with_profile = bool(state)
-    main_app = self.window()
-    if not (main_app and hasattr(main_app, "_get_default_profile_dict")):
-      main_app = next(
-          (w for w in QApplication.topLevelWidgets() if hasattr(w, "_get_default_profile_dict")),
-          None,
+  def _on_sync_toggled(self, checked: bool):
+    self.sync_with_profile = bool(checked)
+    main_win = (
+        self.window().parent()
+        if hasattr(self.window(), "parent") and self.window().parent()
+        else self.window()
+    )
+    if checked and hasattr(main_win, "_apply_lighting_environment"):
+      main_win._apply_lighting_environment(
+          main_win.get_active_lighting_preset_name()
       )
-    if main_app:
-      default_prof = main_app._get_default_profile_dict()
-      default_prof["govee_sync_profile"] = self.sync_with_profile
-      if hasattr(main_app, "save_profiles_to_disk_silent"):
-        main_app.save_profiles_to_disk_silent()
+    elif hasattr(main_win, "refresh_scheme_preview_card"):
+      main_win.refresh_scheme_preview_card()
 
   def _rename_device(self, dev: dict):
     current_name = dev.get("name", dev["ip"])
@@ -2300,6 +2551,13 @@ class GoveeRoomWidget(QWidget):
 
   def _on_color_picked(self, col: QColor):
     self.current_color = col
+    main_win = (
+        self.window().parent()
+        if hasattr(self.window(), "parent") and self.window().parent()
+        else self.window()
+    )
+    if hasattr(main_win, "refresh_scheme_preview_card"):
+      main_win.refresh_scheme_preview_card()
     self.ctrl.set_all_color(col.red(), col.green(), col.blue())
 
   def _on_brightness_changed(self, val: int):
@@ -2321,6 +2579,304 @@ class GoveeRoomWidget(QWidget):
     self.current_color = QColor(r, g, b)
     if self.sync_with_profile:
       self.ctrl.set_all_color(r, g, b)
+
+# ==============================================================================
+# [06C] SCHEME PREVIEW CANVAS & POP-OUT LIGHTING EDITOR DIALOG
+# ==============================================================================
+
+class DeviceSchemePreviewCanvas(QWidget):
+  """Draws a visual hardware representation of the active lighting state."""
+
+  def __init__(self, device_key: str, main_app: "NagaSynapseApp", parent=None):
+    super().__init__(parent)
+    self.device_key = device_key
+    self.main_app = main_app
+    self.setFixedHeight(115)
+
+  def _qcolor(self, val, fallback="#00ff00") -> QColor:
+    if isinstance(val, QColor) and val.isValid():
+      return val
+    if isinstance(val, (list, tuple)) and len(val) >= 3:
+      return QColor(int(val[0]), int(val[1]), int(val[2]))
+    if isinstance(val, str) and QColor(val).isValid():
+      return QColor(val)
+    return QColor(fallback)
+
+  def paintEvent(self, event):
+    painter = QPainter(self)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    w, h = self.width(), self.height()
+
+    painter.setPen(QPen(QColor("#2c2c2c"), 1))
+    painter.setBrush(QColor("#121212"))
+    painter.drawRoundedRect(1, 1, w - 2, h - 2, 5, 5)
+
+    preset_name = self.main_app.get_active_lighting_preset_name()
+    env = self.main_app.lighting_mgr.get(preset_name)
+    matrix_data = env.get("matrix", {}) if isinstance(env, dict) else {}
+    st = self.main_app.device_states.get(self.device_key, {})
+
+    if self.device_key == "mouse":
+      self._paint_mouse(painter, w, h, st, matrix_data.get("mouse"))
+    elif self.device_key == "keyboard":
+      self._paint_keyboard(painter, w, h, st, matrix_data.get("keyboard"))
+    elif self.device_key == "mousepad":
+      self._paint_mousepad(painter, w, h, st)
+    elif self.device_key == "govee":
+      self._paint_govee(painter, w, h)
+
+  def _paint_mouse(self, painter: QPainter, w: int, h: int, st: dict, mouse_buf):
+    if isinstance(mouse_buf, list) and len(mouse_buf) == 3:
+      c_scroll, c_logo, c_side = (self._qcolor(z) for z in mouse_buf)
+    else:
+      base = self._qcolor(st.get("color", "#00ff00"))
+      c_scroll = c_logo = c_side = base
+
+    cx, cy = w // 2, h // 2
+    mw, mh = 54, 92
+    x0, y0 = cx - mw // 2, cy - mh // 2
+
+    # Mouse shell silhouette
+    painter.setPen(QPen(QColor("#4a4a4a"), 1.5))
+    painter.setBrush(QColor("#1e1e1e"))
+    painter.drawRoundedRect(x0, y0, mw, mh, 22, 26)
+
+    # Side thumb grid glow
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(c_side)
+    painter.drawRoundedRect(x0 + 4, y0 + 30, 8, 28, 3, 3)
+
+    # Scroll wheel glow
+    painter.setBrush(c_scroll)
+    painter.drawRoundedRect(cx - 4, y0 + 14, 8, 18, 3, 3)
+
+    # Palm logo glow
+    painter.setBrush(c_logo)
+    painter.drawEllipse(cx - 8, y0 + 54, 16, 16)
+
+  def _paint_keyboard(self, painter: QPainter, w: int, h: int, st: dict, kb_buf):
+    rows, cols = 6, 22
+    pad_x, pad_y = 10, 14
+    board_w, board_h = w - pad_x * 2, h - pad_y * 2
+
+    painter.setPen(QPen(QColor("#3d3d3d"), 1))
+    painter.setBrush(QColor("#1a1a1a"))
+    painter.drawRoundedRect(pad_x - 3, pad_y - 3, board_w + 6, board_h + 6, 4, 4)
+
+    effect = st.get("effect", "Static (Custom Color)")
+    c1 = self._qcolor(st.get("color", "#00ff00"))
+    c2 = self._qcolor(st.get("color2", "#ff00ff"))
+    c3 = self._qcolor(st.get("color3", "#ffffff"))
+
+    base_fill = QColor("#242424") if effect == "Custom Lighting" else c1
+    cell_colors = [[base_fill for _ in range(cols)] for _ in range(rows)]
+
+    if (effect == "Custom Lighting" or (isinstance(kb_buf, dict) and kb_buf)) and isinstance(kb_buf, dict):
+      for key_name, rgb in kb_buf.items():
+        col = self._qcolor(rgb)
+        for r, c in KEYBOARD_COORDS_EXPANDED.get(key_name, ()):
+          if 0 <= r < rows and 0 <= c < cols:
+            cell_colors[r][c] = col
+    elif effect == "Wave":
+      for r in range(rows):
+        for c in range(cols):
+          t = c / max(1, cols - 1)
+          cell_colors[r][c] = c1 if t < 0.33 else (c2 if t < 0.66 else c3)
+    elif effect == "Two-Color Breathe":
+      for r in range(rows):
+        for c in range(cols):
+          cell_colors[r][c] = c1 if (r + c) % 2 == 0 else c2
+    elif effect == "Spectrum Cycling":
+      for r in range(rows):
+        for c in range(cols):
+          hue = int((c / cols) * 359)
+          cell_colors[r][c] = QColor.fromHsv(hue, 255, 255)
+
+    cw = board_w / cols
+    ch = board_h / rows
+    painter.setPen(Qt.PenStyle.NoPen)
+    for r in range(rows):
+      for c in range(cols):
+        painter.setBrush(cell_colors[r][c])
+        painter.drawRoundedRect(
+            int(pad_x + c * cw + 1),
+            int(pad_y + r * ch + 1),
+            max(2, int(cw - 2)),
+            max(2, int(ch - 2)),
+            1,
+            1,
+        )
+  def _paint_mousepad(self, painter: QPainter, w: int, h: int, st: dict):
+    pad_x, pad_y = 14, 14
+    pw, ph = w - pad_x * 2, h - pad_y * 2
+
+    painter.setPen(QPen(QColor("#333333"), 1))
+    painter.setBrush(QColor("#181818"))
+    painter.drawRoundedRect(pad_x, pad_y, pw, ph, 6, 6)
+
+    c1 = self._qcolor(st.get("color", "#00dcff"))
+    c2 = self._qcolor(st.get("color2", "#ffdc00"))
+    effect = st.get("effect", "Chase")
+    chasers = int(st.get("chasers", 2) or 2)
+
+    # Draw 19 edge LEDs around Left -> Bottom -> Right (Firefly V2 U-strip)
+    num_leds = 19
+    coords = []
+    for i in range(num_leds):
+      t = i / (num_leds - 1)
+      if t < 0.32:
+        u = t / 0.32
+        coords.append((pad_x + 3, pad_y + 6 + u * (ph - 12)))
+      elif t < 0.68:
+        u = (t - 0.32) / 0.36
+        coords.append((pad_x + 6 + u * (pw - 12), pad_y + ph - 4))
+      else:
+        u = (t - 0.68) / 0.32
+        coords.append((pad_x + pw - 4, pad_y + ph - 6 - u * (ph - 12)))
+
+    painter.setPen(Qt.PenStyle.NoPen)
+    for idx, (lx, ly) in enumerate(coords):
+      if effect == "Static (Custom Color)":
+        col = c1
+      elif effect == "Cardinal Bloom":
+        col = c1 if idx % 4 in (0, 1) else c2
+      elif effect == "Bounce":
+        col = c1 if idx < num_leds // 2 else c2
+      else:
+        col = c2 if (chasers > 1 and (idx // 4) % 2 == 1) else c1
+      painter.setBrush(col)
+      painter.drawEllipse(int(lx - 3), int(ly - 3), 6, 6)
+
+  def _paint_govee(self, painter: QPainter, w: int, h: int):
+    g_col = (
+        self.main_app.govee_tab.current_color
+        if hasattr(self.main_app, "govee_tab")
+        else QColor("#00ff00")
+    )
+    devices = list(getattr(self.main_app.govee_ctrl, "devices", {}).values())
+    count = max(1, min(4, len(devices)))
+    spacing = w // (count + 1)
+
+    for i in range(count):
+      cx = spacing * (i + 1)
+      cy = h // 2 - 4
+      # Soft ambient halo
+      halo = QColor(g_col)
+      halo.setAlpha(65)
+      painter.setPen(Qt.PenStyle.NoPen)
+      painter.setBrush(halo)
+      painter.drawEllipse(cx - 22, cy - 22, 44, 44)
+
+      # Bulb dome
+      painter.setBrush(g_col)
+      painter.drawEllipse(cx - 11, cy - 12, 22, 22)
+
+      # Screw base
+      painter.setBrush(QColor("#666666"))
+      painter.drawRoundedRect(cx - 6, cy + 9, 12, 8, 2, 2)
+
+
+class LightingEditorDialog(QDialog):
+
+  def __init__(self, main_app: "NagaSynapseApp", initial_tab: int = 0):
+    super().__init__(main_app)
+    self.main_app = main_app
+    self.setWindowTitle("OpenChroma - Lighting & Device Effects Editor")
+    self.resize(940, 560)
+    self.setStyleSheet(main_app.styleSheet())
+
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(14, 14, 14, 14)
+    layout.setSpacing(10)
+
+    # Top bar: Lighting Preset selector + CRUD buttons inside the editor window
+    preset_bar = QHBoxLayout()
+    preset_bar.setSpacing(6)
+    lbl = QLabel("<b>LIGHTING PRESET</b>")
+    lbl.setStyleSheet("border: none;")
+    preset_bar.addWidget(lbl)
+
+    self.preset_combo = QComboBox()
+    self.preset_combo.setMinimumWidth(165)
+    self.preset_combo.addItems(main_app.lighting_mgr.get_names())
+    self.preset_combo.setCurrentText(main_app.get_active_lighting_preset_name())
+    self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
+    preset_bar.addWidget(self.preset_combo)
+
+    for label, slot in (
+        ("+ Save As", self._save_as),
+        ("Rename", self._rename),
+        ("Delete", self._delete),
+        ("Export", self._export),
+        ("Import", self._import),
+    ):
+      btn = QPushButton(label)
+      btn.setFixedHeight(26)
+      if label == "Delete":
+        btn.setStyleSheet(
+            "background-color: #311111; color: #ff6666; border: 1px solid #5a1a1a;"
+        )
+      btn.clicked.connect(slot)
+      preset_bar.addWidget(btn)
+
+    preset_bar.addStretch()
+
+    save_btn = QPushButton("Save & Close Editor")
+    save_btn.setStyleSheet(
+        "background-color: #00ff00; color: #000000; font-weight: bold;"
+        " border: none; padding: 6px 16px; border-radius: 4px;"
+    )
+    save_btn.clicked.connect(self._save_and_close)
+    preset_bar.addWidget(save_btn)
+    layout.addLayout(preset_bar)
+
+    main_app.device_subtabs.setCurrentIndex(initial_tab)
+    main_app.device_subtabs.show()
+    layout.addWidget(main_app.device_subtabs)
+
+  def _sync_combo(self):
+    curr = self.main_app.get_active_lighting_preset_name()
+    self.preset_combo.blockSignals(True)
+    self.preset_combo.clear()
+    self.preset_combo.addItems(self.main_app.lighting_mgr.get_names())
+    self.preset_combo.setCurrentText(curr)
+    self.preset_combo.blockSignals(False)
+
+  def _on_preset_changed(self, name: str):
+    self.main_app.handle_lighting_preset_change(name)
+
+  def _save_as(self):
+    self.main_app.save_as_lighting_preset()
+    self._sync_combo()
+
+  def _rename(self):
+    self.main_app.rename_lighting_preset()
+    self._sync_combo()
+
+  def _delete(self):
+    self.main_app.delete_lighting_preset()
+    self._sync_combo()
+
+  def _export(self):
+    self.main_app.export_lighting_preset()
+
+  def _import(self):
+    self.main_app.import_lighting_preset()
+    self._sync_combo()
+
+  def _detach_subtabs(self):
+    # Prevent QDialog destruction from deleting the shared device_subtabs widget
+    self.main_app.device_subtabs.hide()
+    self.main_app.device_subtabs.setParent(None)
+
+  def _save_and_close(self):
+    self.main_app.save_to_disk()
+    self._detach_subtabs()
+    self.accept()
+
+  def reject(self):
+    self._detach_subtabs()
+    super().reject()
 
 # ==============================================================================
 # [07] MAIN APPLICATION CONTROLLER (NagaSynapseApp)
@@ -2351,6 +2907,10 @@ class NagaSynapseApp(QWidget):
 
     self.shutdown_event = threading.Event()
     self.profiles = self.load_profiles()
+    self.lighting_mgr = LightingEnvironmentManager()
+    self.lighting_override_preset: Optional[str] = None
+    self.hold_lighting: bool = False
+    self._migrate_legacy_profile_lighting()
     self.razer = RazerBackend()
     self.is_mmo_mouse = self.detect_mmo_mouse()
 
@@ -2415,7 +2975,7 @@ class NagaSynapseApp(QWidget):
 
     self.profile_timer = QTimer(self)
     self.profile_timer.timeout.connect(self.poll_active_window)
-    self.profile_timer.start(1500)
+    self.profile_timer.start(500)
 
     self.hwdb_remapper = HwdbRemapper(self.razer)
 
@@ -2513,15 +3073,6 @@ class NagaSynapseApp(QWidget):
   # [07.2] Profile Persistence, Selection & Import/Export
   # ----------------------------------------------------------------------------
 
-  def _is_valid_profile_json(self, path):
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-      return False
-    try:
-      with open(path, "r") as f:
-        data = json.load(f)
-      return isinstance(data, dict) and len(data) > 0
-    except Exception:
-      return False
 
   def learn_current_window_for_profile(self, profile_name: str):
     if not profile_name or profile_name == "Default Profile":
@@ -2544,17 +3095,6 @@ class NagaSynapseApp(QWidget):
       if item and item not in ("wine", "wine64", "wineserver", "steam_proton", "openchroma"):
         self.register_active_alias(profile_name, item)
 
-  def _rotate_profile_backups(self):
-    # Only rotate if the current live file parses cleanly as non-empty JSON
-    if not self._is_valid_profile_json(PROFILE_FILE):
-      return
-    for slot in (3, 2):
-      src = f"{PROFILE_FILE}.bak.{slot - 1}"
-      dst = f"{PROFILE_FILE}.bak.{slot}"
-      if os.path.exists(src):
-        os.replace(src, dst)
-    shutil.copy2(PROFILE_FILE, f"{PROFILE_FILE}.bak.1")
-
   def _normalize_loaded_profiles(self, data):
     for k, v in data.items():
       if isinstance(v, dict):
@@ -2565,40 +3105,59 @@ class NagaSynapseApp(QWidget):
           data[k]["aliases"] = [base + ".exe", base, k.lower()]
     return data
 
+  def _migrate_legacy_profile_lighting(self):
+    """One-time migration of inline profile lighting into lighting_environments.json."""
+    profiles_dirty = False
+    default_prof = self._get_default_profile_dict()
+    govee_base = {
+        "sync_profile": bool(default_prof.get("govee_sync_profile", True)),
+        "brightness": int(default_prof.get("govee_brightness", 100)),
+        "color": "#00ff00",
+    }
+
+    for prof_name, prof_data in self.profiles.items():
+      if not isinstance(prof_data, dict):
+        continue
+
+      has_legacy = "lighting_states" in prof_data or "matrix" in prof_data
+      if has_legacy:
+        preset_name = "Default" if prof_name == "Default Profile" else prof_name
+        if (
+            self.lighting_mgr.migrated_from_empty
+            or preset_name not in self.lighting_mgr.environments
+        ):
+          env_payload = _make_default_lighting_env()
+          if isinstance(prof_data.get("lighting_states"), dict):
+            env_payload["lighting_states"].update(prof_data["lighting_states"])
+          if isinstance(prof_data.get("matrix"), dict):
+            env_payload["matrix"] = prof_data["matrix"]
+          env_payload["govee"] = dict(govee_base)
+          self.lighting_mgr.save(preset_name, env_payload)
+
+        prof_data.pop("lighting_states", None)
+        prof_data.pop("matrix", None)
+        prof_data.setdefault("lighting_profile", preset_name)
+        profiles_dirty = True
+      elif "lighting_profile" not in prof_data:
+        prof_data["lighting_profile"] = "Default"
+        profiles_dirty = True
+
+    if profiles_dirty:
+      self.lighting_mgr.persist()
+      self.save_profiles_to_disk_silent()
+
   def load_profiles(self):
     default_blueprints = {
         "Default Profile": {
             "bindings": {},
             "dpi": 1800,
             "aliases": ["default"],
+            "lighting_profile": "Default",
         },
     }
-    candidates = [
-        PROFILE_FILE,
-        f"{PROFILE_FILE}.bak.1",
-        f"{PROFILE_FILE}.bak.2",
-        f"{PROFILE_FILE}.bak.3",
-    ]
-    for path in candidates:
-      if not os.path.exists(path):
-        continue
-      try:
-        with open(path, "r") as f:
-          data = json.load(f)
-        if isinstance(data, dict) and data:
-          normalized = self._normalize_loaded_profiles(data)
-          if path != PROFILE_FILE:
-            logger.warning(
-                "Primary profile file corrupt; auto-recovered from %s", path
-            )
-            os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-            tmp_file = PROFILE_FILE + ".tmp"
-            with open(tmp_file, "w") as out:
-              json.dump(normalized, out, indent=4, default=str)
-            os.replace(tmp_file, PROFILE_FILE)
-          return normalized
-      except Exception as e:
-        logger.error(f"Failed to load profiles from {path}: {e}")
+    data = _load_json_with_backups(PROFILE_FILE)
+    if data:
+      return self._normalize_loaded_profiles(data)
     return default_blueprints
 
   def get_profile_names(self):
@@ -2670,69 +3229,85 @@ class NagaSynapseApp(QWidget):
 
   def save_profiles_to_disk_silent(self):
     try:
-      os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-      payload = json.dumps(self.profiles, indent=4, default=str)
-      tmp_file = PROFILE_FILE + ".tmp"
-      with open(tmp_file, "w") as f:
-        f.write(payload)
-      self._rotate_profile_backups()
-      os.replace(tmp_file, PROFILE_FILE)
+      _atomic_write_json(PROFILE_FILE, self.profiles)
     except Exception as e:
       logger.error(f"Failed to save profiles quietly: {e}")
+
+  def _build_current_lighting_payload(self) -> dict:
+    serialized_states = {}
+    for tgt, st in self.device_states.items():
+      serialized_states[tgt] = {
+          k: (v.name() if isinstance(v, QColor) else v)
+          for k, v in st.items()
+          if not k.startswith("_")
+      }
+
+    curr_preset = self.get_active_lighting_preset_name()
+    existing_env = self.lighting_mgr.get(curr_preset)
+    matrix_out = dict(existing_env.get("matrix", {}))
+
+    if hasattr(self, "active_paint_widget") and hasattr(
+        self.active_paint_widget, "color_buffer"
+    ):
+      raw_buf = self.active_paint_widget.color_buffer
+      if isinstance(raw_buf, dict):
+        clean_buf = {
+            str(k): (v.name() if isinstance(v, QColor) else v)
+            for k, v in raw_buf.items()
+        }
+      elif isinstance(raw_buf, list):
+        clean_buf = [
+            v.name() if isinstance(v, QColor) else v for v in raw_buf
+        ]
+      else:
+        clean_buf = raw_buf
+      matrix_out[self.current_target] = clean_buf
+
+    govee_out = dict(existing_env.get("govee", {}))
+    if hasattr(self, "govee_tab"):
+      govee_out["sync_profile"] = bool(self.govee_tab.sync_with_profile)
+      govee_out["brightness"] = int(self.govee_tab.bright_slider.value())
+      govee_out["color"] = self.govee_tab.current_color.name()
+
+    return {
+        "lighting_states": serialized_states,
+        "matrix": matrix_out,
+        "govee": govee_out,
+    }
+
+  def get_active_lighting_preset_name(self) -> str:
+    if self.lighting_override_preset and (
+        self.lighting_override_preset in self.lighting_mgr.environments
+    ):
+      return self.lighting_override_preset
+    curr_prof = self.get_active_profile_name()
+    prof_data = self.profiles.get(curr_prof, {})
+    if isinstance(prof_data, dict):
+      preset = prof_data.get("lighting_profile", "Default")
+      if preset in self.lighting_mgr.environments:
+        return preset
+    return "Default"
 
   def save_to_disk(self):
     self.save_current_binding()
 
     curr_prof = self.get_active_profile_name()
+    preset_name = self.get_active_lighting_preset_name()
     if curr_prof in self.profiles and isinstance(
         self.profiles[curr_prof], dict
     ):
-      if "matrix" not in self.profiles[curr_prof]:
-        self.profiles[curr_prof]["matrix"] = {}
+      self.profiles[curr_prof]["lighting_profile"] = preset_name
+      self.profiles[curr_prof].pop("matrix", None)
+      self.profiles[curr_prof].pop("lighting_states", None)
 
-      serialized_states = {}
-      for tgt, st in self.device_states.items():
-        serialized_states[tgt] = {
-            k: (v.name() if isinstance(v, QColor) else v)
-            for k, v in st.items()
-            if not k.startswith("_")
-        }
-      self.profiles[curr_prof]["lighting_states"] = serialized_states
-
-      if hasattr(self, "active_paint_widget") and hasattr(
-          self.active_paint_widget, "color_buffer"
-      ):
-        raw_buf = self.active_paint_widget.color_buffer
-        if isinstance(raw_buf, dict):
-          clean_buf = {
-              str(k): (v.name() if isinstance(v, QColor) else v)
-              for k, v in raw_buf.items()
-          }
-        elif isinstance(raw_buf, list):
-          clean_buf = [
-              v.name() if isinstance(v, QColor) else v for v in raw_buf
-          ]
-        else:
-          clean_buf = raw_buf
-        self.profiles[curr_prof]["matrix"][self.current_target] = clean_buf
+    self.lighting_mgr.save(preset_name, self._build_current_lighting_payload())
 
     for profile_name, profile_data in self.profiles.items():
       if isinstance(profile_data, dict) and "aliases" not in profile_data:
         base = profile_name.lower().replace(" ", "")
         profile_data["aliases"] = [base + ".exe", base, profile_name.lower()]
 
-      if hasattr(self, "govee_tab"):
-        self._get_default_profile_dict()["govee_brightness"] = int(
-          self.govee_tab.bright_slider.value()
-      )
-
-    os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-    payload = json.dumps(self.profiles, indent=4, default=str)
-    tmp_file = PROFILE_FILE + ".tmp"
-    with open(tmp_file, "w") as f:
-      f.write(payload)
-    self._rotate_profile_backups()
-    os.replace(tmp_file, PROFILE_FILE)
+    _atomic_write_json(PROFILE_FILE, self.profiles)
 
     self._refresh_login_rgb_button()
     self.update_button_visuals()
@@ -2746,8 +3321,14 @@ class NagaSynapseApp(QWidget):
     ):
       self.active_paint_widget.flush_frame()
     QMessageBox.information(
-        self, "Success", "Layout profiles and DPI settings successfully updated."
+        self,
+        "Success",
+        f"Profile '{curr_prof}' and lighting preset '{preset_name}' saved.",
     )
+
+    if hasattr(self, "refresh_scheme_preview_card"):
+      self.refresh_scheme_preview_card()
+
 
   def _normalize_chaser_count(self, value) -> int:
     try:
@@ -2789,230 +3370,351 @@ class NagaSynapseApp(QWidget):
     self._update_remap_mode_badge()
 
     prof_data = self.profiles.get(profile_name, {})
-    if isinstance(prof_data, dict):
-      if "dpi" in prof_data:
-        target_dpi = prof_data["dpi"]
-        self.dpi_slider.blockSignals(True)
-        self.dpi_slider.setValue(target_dpi)
-        self.dpi_slider.blockSignals(False)
-        self.dpi_label.setText(
-            f"Current DPI: <b>{target_dpi}</b> (Profile Preset)"
-        )
-        self._apply_hw_dpi(target_dpi)
-
-      matrix_data = prof_data.get("matrix", {})
-
-      self.device_states.setdefault("keyboard", {})
-      self.device_states.setdefault("mouse", {})
-      self.device_states.setdefault(
-          "mousepad",
-          {
-              "color": QColor(*DEFAULT_MOUSEMAT_RGB),
-              "color2": QColor(255, 220, 0),
-              "active_slot": 1,
-              "effect": "Chase",
-              "brightness": 100,
-              "speed": 15,
-              "chasers": 2,
-              "tail_fade": 60,
-              "chase_clockwise": False,
-              "phase": 0,
-              "bloom_radius": 0,
-              "bloom_dir": 1,
-          },
+    if isinstance(prof_data, dict) and "dpi" in prof_data:
+      target_dpi = prof_data["dpi"]
+      self.dpi_slider.blockSignals(True)
+      self.dpi_slider.setValue(target_dpi)
+      self.dpi_slider.blockSignals(False)
+      self.dpi_label.setText(
+          f"Current DPI: <b>{target_dpi}</b> (Profile Preset)"
       )
+      self._apply_hw_dpi(target_dpi)
 
-      if "lighting_states" in prof_data and isinstance(
-          prof_data["lighting_states"], dict
-      ):
-        for target, state in prof_data["lighting_states"].items():
-          if not isinstance(state, dict):
-            continue
-          merged_state = {}
-          for key, val in state.items():
-            if key in ("color", "color2", "color3") and isinstance(val, str):
-              merged_state[key] = QColor(val)
-            elif key == "chasers":
-              merged_state[key] = self._normalize_chaser_count(val)
-            else:
-              merged_state[key] = val
-          self.device_states.setdefault(target, {}).update(merged_state)
-        self.refresh_lighting_ui_from_state()
+    if not getattr(self, "hold_lighting", False):
+      self.lighting_override_preset = None
+      preset_name = self.get_active_lighting_preset_name()
+      if hasattr(self, "sync_lighting_preset_dropdown"):
+        self.sync_lighting_preset_dropdown(preset_name)
+      self._apply_lighting_environment(preset_name)
 
-      raw_kb_buffer = matrix_data.get("keyboard", {})
-      kb_buffer = {}
-      if isinstance(raw_kb_buffer, dict):
-        for k, v in raw_kb_buffer.items():
-          if isinstance(v, list) and len(v) == 3:
-            kb_buffer[k] = v
-          elif isinstance(v, str):
-            try:
-              col = QColor(v)
-              kb_buffer[k] = [col.red(), col.green(), col.blue()]
-            except Exception:
-              pass
+  def _apply_lighting_environment(self, preset_name: str):
+    env = self.lighting_mgr.get(preset_name)
+    lighting_states = env.get("lighting_states", {})
+    matrix_data = env.get("matrix", {})
+    govee_data = env.get("govee", {})
+
+    self.device_states.setdefault("keyboard", {})
+    self.device_states.setdefault("mouse", {})
+    self.device_states.setdefault(
+        "mousepad",
+        {
+            "color": QColor(*DEFAULT_MOUSEMAT_RGB),
+            "color2": QColor(255, 220, 0),
+            "active_slot": 1,
+            "effect": "Chase",
+            "brightness": 100,
+            "speed": 15,
+            "chasers": 2,
+            "tail_fade": 60,
+            "chase_clockwise": False,
+            "phase": 0,
+            "bloom_radius": 0,
+            "bloom_dir": 1,
+        },
+    )
+
+    if isinstance(lighting_states, dict):
+      for target, state in lighting_states.items():
+        if not isinstance(state, dict):
+          continue
+        merged_state = {}
+        for key, val in state.items():
+          if key in ("color", "color2", "color3") and isinstance(val, str):
+            merged_state[key] = QColor(val)
+          elif key == "chasers":
+            merged_state[key] = self._normalize_chaser_count(val)
           else:
-            kb_buffer[k] = v
+            merged_state[key] = val
+        self.device_states.setdefault(target, {}).update(merged_state)
+      self.refresh_lighting_ui_from_state()
 
-      if kb_buffer:
-        self.device_states["keyboard"]["effect"] = "Custom Lighting"
+    raw_kb_buffer = matrix_data.get("keyboard", {}) if isinstance(matrix_data, dict) else {}
+    kb_buffer = {}
+    if isinstance(raw_kb_buffer, dict):
+      for k, v in raw_kb_buffer.items():
+        if isinstance(v, list) and len(v) == 3:
+          kb_buffer[k] = v
+        elif isinstance(v, str):
+          col = QColor(v)
+          if col.isValid():
+            kb_buffer[k] = [col.red(), col.green(), col.blue()]
+        else:
+          kb_buffer[k] = v
 
-        if hasattr(self, "effect_combo"):
-          self.effect_combo.blockSignals(True)
-          self.effect_combo.setCurrentText("Custom Lighting")
-          if (
-              hasattr(self, "current_target")
-              and self.current_target == "keyboard"
-          ):
-            self.effect_combo.setEnabled(False)
-          self.effect_combo.blockSignals(False)
+    if kb_buffer:
+      self.device_states["keyboard"]["effect"] = "Custom Lighting"
+      if hasattr(self, "effect_combo"):
+        self.effect_combo.blockSignals(True)
+        self.effect_combo.setCurrentText("Custom Lighting")
+        if getattr(self, "current_target", "") == "keyboard":
+          self.effect_combo.setEnabled(False)
+        self.effect_combo.blockSignals(False)
+      if hasattr(self, "lighting_stack") and self.lighting_stack.currentIndex() != 1:
+        self.lighting_stack.setCurrentIndex(1)
+        if hasattr(self, "update_mode_button_styles"):
+          self.update_mode_button_styles("matrix")
+      if (
+          hasattr(self, "active_paint_widget")
+          and getattr(self, "current_target", "") == "keyboard"
+          and hasattr(self.active_paint_widget, "load_frame")
+      ):
+        self.active_paint_widget.load_frame(kb_buffer)
+    else:
+      if self.device_states.get("keyboard", {}).get("effect") == "Custom Lighting":
+        self.device_states["keyboard"]["effect"] = "Static (Custom Color)"
+      if hasattr(self, "effect_combo") and getattr(self, "current_target", "") == "keyboard":
+        self.effect_combo.setEnabled(True)
+        current_effect = self.device_states["keyboard"].get(
+            "effect", "Static (Custom Color)"
+        )
+        self.effect_combo.blockSignals(True)
+        self.effect_combo.setCurrentText(current_effect)
+        self.effect_combo.blockSignals(False)
 
-        if (
-            hasattr(self, "lighting_stack")
-            and self.lighting_stack.currentIndex() != 1
-        ):
-          self.lighting_stack.setCurrentIndex(1)
-          if hasattr(self, "update_mode_button_styles"):
-            self.update_mode_button_styles("matrix")
+    mouse_buffer = matrix_data.get("mouse", []) if isinstance(matrix_data, dict) else []
+    has_custom_mouse = isinstance(mouse_buffer, list) and len(mouse_buffer) == 3
+    if has_custom_mouse:
+      self.device_states["mouse"]["effect"] = "Custom Lighting"
+      if hasattr(self, "effect_combo"):
+        self.effect_combo.blockSignals(True)
+        self.effect_combo.setCurrentText("Custom Lighting")
+        if getattr(self, "current_target", "") == "mouse":
+          self.effect_combo.setEnabled(False)
+        self.effect_combo.blockSignals(False)
+      if (
+          hasattr(self, "active_paint_widget")
+          and getattr(self, "current_target", "") == "mouse"
+          and hasattr(self.active_paint_widget, "load_frame")
+      ):
+        self.active_paint_widget.load_frame(mouse_buffer)
+    else:
+      default_mouse_buf = [
+          list(DEFAULT_SCROLL_RGB),
+          list(DEFAULT_LOGO_RGB),
+          list(DEFAULT_KEYPAD_RGB),
+      ]
+      if hasattr(self, "active_paint_widget") and isinstance(
+          self.active_paint_widget, MouseZoneWidget
+      ):
+        self.active_paint_widget.load_frame(default_mouse_buf)
+      if hasattr(self, "effect_combo") and getattr(self, "current_target", "") == "mouse":
+        self.effect_combo.setEnabled(True)
 
-        if not getattr(self, "_defer_initial_rgb", False) and hasattr(
-            self, "restore_keyboard_matrix_buffer"
-        ):
-          self.restore_keyboard_matrix_buffer(kb_buffer)
+    # Push hardware USB/OpenRazer RGB updates off the Qt main thread so Alt-Tab never stutters
+    if not getattr(self, "_defer_initial_rgb", False):
+      kb_snapshot = dict(kb_buffer) if kb_buffer else None
+      mouse_snapshot = [list(z) for z in mouse_buffer] if has_custom_mouse else None
 
-        if (
-            hasattr(self, "active_paint_widget")
-            and hasattr(self, "current_target")
-            and self.current_target == "keyboard"
-        ):
-          if hasattr(self.active_paint_widget, "load_frame"):
-            self.active_paint_widget.load_frame(kb_buffer)
-      else:
-        if (
-            self.device_states.get("keyboard", {}).get("effect")
-            == "Custom Lighting"
-        ):
-          self.device_states["keyboard"]["effect"] = "Static (Custom Color)"
-
-        if (
-            hasattr(self, "effect_combo")
-            and hasattr(self, "current_target")
-            and self.current_target == "keyboard"
-        ):
-          self.effect_combo.setEnabled(True)
-          current_effect = self.device_states["keyboard"].get(
-              "effect", "Static (Custom Color)"
-          )
-          self.effect_combo.blockSignals(True)
-          self.effect_combo.setCurrentText(current_effect)
-          self.effect_combo.blockSignals(False)
-
-        if hasattr(self, "clear_keyboard_matrix_buffer"):
-          try:
-            self.clear_keyboard_matrix_buffer()
-          except Exception:
-            pass
-
-      mouse_buffer = matrix_data.get("mouse", [])
-      if isinstance(mouse_buffer, list) and len(mouse_buffer) == 3:
-        self.device_states["mouse"]["effect"] = "Custom Lighting"
-
-        if hasattr(self, "effect_combo"):
-          self.effect_combo.blockSignals(True)
-          self.effect_combo.setCurrentText("Custom Lighting")
-          if hasattr(self, "current_target") and self.current_target == "mouse":
-            self.effect_combo.setEnabled(False)
-          self.effect_combo.blockSignals(False)
-
-        if not getattr(self, "_defer_initial_rgb", False):
-          self.restore_mouse_zones_buffer(mouse_buffer)
-
-        if (
-            hasattr(self, "active_paint_widget")
-            and hasattr(self, "current_target")
-            and self.current_target == "mouse"
-        ):
-          if hasattr(self.active_paint_widget, "load_frame"):
-            self.active_paint_widget.load_frame(mouse_buffer)
-      else:
-        default_mouse_buf = [
-            list(DEFAULT_SCROLL_RGB),
-            list(DEFAULT_LOGO_RGB),
-            list(DEFAULT_KEYPAD_RGB),
-        ]
-        if not getattr(self, "_defer_initial_rgb", False) and hasattr(
-            self.razer, "paint_mouse_zones"
-        ):
+      def _hw_rgb_worker():
+        if kb_snapshot and hasattr(self, "restore_keyboard_matrix_buffer"):
+          self.restore_keyboard_matrix_buffer(kb_snapshot)
+        if mouse_snapshot:
+          scroll_rgb = tuple(int(c) for c in mouse_snapshot[0])
+          logo_rgb = tuple(int(c) for c in mouse_snapshot[1])
+          keypad_rgb = tuple(int(c) for c in mouse_snapshot[2])
+          if hasattr(self.razer, "paint_mouse_zones"):
+            self.razer.paint_mouse_zones(scroll_rgb, logo_rgb, keypad_rgb)
+          elif hasattr(self.razer, "set_mouse_zones"):
+            self.razer.set_mouse_zones(scroll_rgb, logo_rgb, keypad_rgb)
+        elif hasattr(self.razer, "paint_mouse_zones"):
           self.razer.paint_mouse_zones()
-        if hasattr(self, "active_paint_widget") and isinstance(
-            self.active_paint_widget, MouseZoneWidget
-        ):
-          self.active_paint_widget.load_frame(default_mouse_buf)
-        if (
-            hasattr(self, "effect_combo")
-            and hasattr(self, "current_target")
-            and self.current_target == "mouse"
-        ):
-          self.effect_combo.setEnabled(True)
+
+      threading.Thread(target=_hw_rgb_worker, daemon=True).start()
 
     if hasattr(self, "govee_tab"):
       default_green = QColor(0, 255, 0)
       picked_col = None
 
-      # 1. If keyboard is in Custom Lighting mode, grab the dominant color from its saved matrix
-      if isinstance(kb_buffer, dict) and kb_buffer:
-        from collections import Counter
-        rgb_counts = Counter(
-            tuple(int(c) for c in rgb)
-            for rgb in kb_buffer.values()
-            if isinstance(rgb, (list, tuple)) and len(rgb) == 3
-        )
-        if rgb_counts:
-          dominant_rgb = rgb_counts.most_common(1)[0][0]
-          picked_col = QColor(*dominant_rgb)
+      if isinstance(govee_data, dict):
+        if "sync_profile" in govee_data:
+          sync_val = bool(govee_data["sync_profile"])
+          self.govee_tab.sync_chk.blockSignals(True)
+          self.govee_tab.sync_chk.setChecked(sync_val)
+          self.govee_tab.sync_chk.blockSignals(False)
+          self.govee_tab.sync_with_profile = sync_val
+        if "brightness" in govee_data:
+          b_val = max(1, min(100, int(govee_data["brightness"])))
+          self.govee_tab.bright_slider.blockSignals(True)
+          self.govee_tab.bright_slider.setValue(b_val)
+          self.govee_tab.bright_slider.blockSignals(False)
+          self.govee_tab.bright_lbl.setText(f"Room Brightness: <b>{b_val}%</b>")
 
-      # 2. Otherwise check saved lighting_states for devices NOT in Custom Lighting mode
-      if picked_col is None and isinstance(prof_data, dict) and isinstance(prof_data.get("lighting_states"), dict):
-        for tgt in ("keyboard", "mouse", "mousepad"):
-          st_dict = prof_data["lighting_states"].get(tgt, {})
-          if st_dict.get("effect") == "Custom Lighting":
-            continue
-          raw_hex = st_dict.get("color")
-          if isinstance(raw_hex, str) and QColor(raw_hex).isValid():
-            candidate = QColor(raw_hex)
-            if candidate != default_green:
-              picked_col = candidate
+      if not self.govee_tab.sync_with_profile:
+        saved_hex = govee_data.get("color") if isinstance(govee_data, dict) else None
+        if isinstance(saved_hex, str) and QColor(saved_hex).isValid():
+          self.govee_tab.current_color = QColor(saved_hex)
+      else:
+        if isinstance(kb_buffer, dict) and kb_buffer:
+          from collections import Counter
+          rgb_counts = Counter(
+              tuple(int(c) for c in rgb)
+              for rgb in kb_buffer.values()
+              if isinstance(rgb, (list, tuple)) and len(rgb) == 3
+          )
+          if rgb_counts:
+            picked_col = QColor(*rgb_counts.most_common(1)[0][0])
+
+        if picked_col is None and isinstance(lighting_states, dict):
+          for tgt in ("keyboard", "mouse", "mousepad"):
+            st_dict = lighting_states.get(tgt, {})
+            if st_dict.get("effect") == "Custom Lighting":
+              continue
+            raw_hex = st_dict.get("color")
+            if isinstance(raw_hex, str) and QColor(raw_hex).isValid():
+              candidate = QColor(raw_hex)
+              if candidate != default_green:
+                picked_col = candidate
+                break
+
+        if picked_col is None and has_custom_mouse:
+          for zone_rgb in mouse_buffer:
+            if list(zone_rgb) != [0, 255, 0]:
+              picked_col = QColor(*zone_rgb)
               break
 
-      # 3. Fallback: check custom mouse zone buffer
-      if picked_col is None and isinstance(mouse_buffer, list) and len(mouse_buffer) == 3:
-        for zone_rgb in mouse_buffer:
-          if list(zone_rgb) != [0, 255, 0]:
-            picked_col = QColor(*zone_rgb)
-            break
+        if picked_col is None:
+          picked_col = self.device_states.get(self.current_target, {}).get("color", default_green)
 
-      # 4. Final fallback: active target's preset color
-      if picked_col is None:
-        picked_col = self.device_states.get(self.current_target, {}).get("color", default_green)
+        self.govee_tab.on_profile_color_changed(
+            picked_col.red(), picked_col.green(), picked_col.blue()
+        )
 
-      self.govee_tab.on_profile_color_changed(
-          picked_col.red(), picked_col.green(), picked_col.blue()
+    self.refresh_scheme_preview_card()
+
+  def sync_lighting_preset_dropdown(self, preset_name: str):
+    if not hasattr(self, "lighting_preset_combo"):
+      return
+    self.lighting_preset_combo.blockSignals(True)
+    self.lighting_preset_combo.clear()
+    self.lighting_preset_combo.addItems(self.lighting_mgr.get_names())
+    idx = self.lighting_preset_combo.findText(preset_name)
+    if idx >= 0:
+      self.lighting_preset_combo.setCurrentIndex(idx)
+    self.lighting_preset_combo.blockSignals(False)
+
+  def handle_lighting_preset_change(self, preset_name: str):
+    if not preset_name or preset_name not in self.lighting_mgr.environments:
+      return
+    self.lighting_override_preset = preset_name
+    curr_prof = self.get_active_profile_name()
+    if curr_prof in self.profiles and isinstance(self.profiles[curr_prof], dict):
+      self.profiles[curr_prof]["lighting_profile"] = preset_name
+    self._apply_lighting_environment(preset_name)
+
+  def _on_hold_lighting_toggled(self, checked: bool):
+    self.hold_lighting = bool(checked)
+    if not self.hold_lighting:
+      self.lighting_override_preset = None
+      preset_name = self.get_active_lighting_preset_name()
+      if hasattr(self, "sync_lighting_preset_dropdown"):
+        self.sync_lighting_preset_dropdown(preset_name)
+      self._apply_lighting_environment(preset_name)
+
+  def save_as_lighting_preset(self):
+    name, ok = QInputDialog.getText(
+        self, "Save Lighting Preset As", "Enter new lighting preset name:"
+    )
+    if not ok or not name.strip():
+      return
+    try:
+      created = self.lighting_mgr.save_as(
+          name, self._build_current_lighting_payload()
       )
+      self.lighting_override_preset = created
+      curr_prof = self.get_active_profile_name()
+      if curr_prof in self.profiles and isinstance(self.profiles[curr_prof], dict):
+        self.profiles[curr_prof]["lighting_profile"] = created
+        self.save_profiles_to_disk_silent()
+      self.sync_lighting_preset_dropdown(created)
+      QMessageBox.information(
+          self, "Saved", f"Lighting preset '{created}' created."
+      )
+    except ValueError as err:
+      QMessageBox.warning(self, "Invalid Name", str(err))
+
+  def rename_lighting_preset(self):
+    current = self.get_active_lighting_preset_name()
+    if current == "Default":
+      QMessageBox.warning(
+          self, "Protected", "The 'Default' lighting preset cannot be renamed."
+      )
+      return
+    new_name, ok = QInputDialog.getText(
+        self, "Rename Lighting Preset", "New preset name:", text=current
+    )
+    if not ok or not new_name.strip() or new_name.strip() == current:
+      return
+    try:
+      updated = self.lighting_mgr.rename(current, new_name, self.profiles)
+      self.lighting_override_preset = new_name.strip()
+      self.sync_lighting_preset_dropdown(new_name.strip())
+      if updated:
+        self.save_profiles_to_disk_silent()
+    except (ValueError, KeyError) as err:
+      QMessageBox.warning(self, "Error", str(err))
+
+  def delete_lighting_preset(self):
+    current = self.get_active_lighting_preset_name()
+    if current == "Default":
+      QMessageBox.warning(
+          self, "Protected", "The 'Default' lighting preset cannot be deleted."
+      )
+      return
+    reply = QMessageBox.question(
+        self,
+        "Delete Preset",
+        f"Delete lighting preset '{current}'?",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    if reply == QMessageBox.StandardButton.Yes:
+      updated = self.lighting_mgr.delete(current, self.profiles)
+      self.lighting_override_preset = "Default"
+      self.sync_lighting_preset_dropdown("Default")
+      self._apply_lighting_environment("Default")
+      if updated:
+        self.save_profiles_to_disk_silent()
+
+  def export_lighting_preset(self):
+    current = self.get_active_lighting_preset_name()
+    default_fn = os.path.expanduser(f"~/{current.lower().replace(' ', '_')}_lighting.json")
+    path, _ = QFileDialog.getSaveFileName(
+        self, "Export Lighting Preset", default_fn, "JSON Files (*.json)"
+    )
+    if path:
+      self.lighting_mgr.export_preset(current, path)
+      QMessageBox.information(self, "Exported", f"Preset '{current}' exported.")
+
+  def import_lighting_preset(self):
+    path, _ = QFileDialog.getOpenFileName(
+        self, "Import Lighting Preset", os.path.expanduser("~"), "JSON Files (*.json)"
+    )
+    if path:
+      try:
+        imported = self.lighting_mgr.import_preset(path)
+        self.sync_lighting_preset_dropdown(imported)
+        self.handle_lighting_preset_change(imported)
+        QMessageBox.information(self, "Imported", f"Imported preset '{imported}'.")
+      except Exception as err:
+        QMessageBox.critical(self, "Import Error", str(err))
 
   def create_profile(self):
-    text, ok = QInputDialog.getText(self, "New Profile", "Enter name:")
-    if ok and text.strip() and text.strip() not in self.profiles:
-      new_name = text.strip()
-      self.profiles[new_name] = {"bindings": {}, "dpi": 1800}
-
-      for combo in self.profile_dropdowns:
-        combo.blockSignals(True)
-        combo.addItem(new_name)
-        combo.setCurrentText(new_name)
-        combo.blockSignals(False)
-
-      self.update_tray_profile_menu()
-      self.change_profile(0)
+      name, ok = QInputDialog.getText(self, "New Profile", "Profile name:")
+      if not ok or not name.strip():
+        return
+      name = name.strip()
+      if name in self.profiles:
+        QMessageBox.warning(
+            self, "Duplicate Profile", f"Profile '{name}' already exists."
+        )
+        return
+      self.profiles[name] = {}
+      self.save_profiles()
+      if hasattr(self, "profile_combo"):
+        self.profile_combo.addItem(name)
+        self.profile_combo.setCurrentText(name)
+      elif hasattr(self, "refresh_profile_list"):
+        self.refresh_profile_list()
 
   def rename_profile(self):
     current_prof = self.get_active_profile_name()
@@ -3112,7 +3814,7 @@ class NagaSynapseApp(QWidget):
     file_path, _ = QFileDialog.getSaveFileName(
         self,
         "Export Profiles",
-        os.path.expanduser("~/naga_profiles_backup.json"),
+        os.path.expanduser("~/openchroma_profiles_backup.json"),
         "JSON Files (*.json)",
     )
     if file_path:
@@ -3323,11 +4025,19 @@ class NagaSynapseApp(QWidget):
 
   def handle_auto_window_switch(self, window_info):
     win_id, class_tokens, window_title = window_info
-    if should_ignore_window(window_title, " ".join(class_tokens)):
-      self._sync_universal_game_rgb(False)
+    clean_title = window_title.strip().lower()
+
+    # Keep active profile selected while configuring OpenChroma itself
+    if "openchroma" in clean_title or "openchroma" in " ".join(class_tokens).lower():
       return
 
-    clean_title = window_title.strip().lower()
+    if should_ignore_window(window_title, " ".join(class_tokens)):
+      self._sync_universal_game_rgb(False)
+      if self.get_active_profile_name() != "Default Profile":
+        self.sync_all_profile_dropdowns("Default Profile")
+        self.change_profile(0)
+      return
+
     proc_info = self._inspect_window_process(win_id)
     proc_cmdline = proc_info["cmdline"]
     steam_token = proc_info["steam_app_id"]
@@ -3381,6 +4091,9 @@ class NagaSynapseApp(QWidget):
       )
     else:
       self._sync_universal_game_rgb(False)
+      if self.get_active_profile_name() != "Default Profile":
+        self.sync_all_profile_dropdowns("Default Profile")
+        self.change_profile(0)
 
   # ----------------------------------------------------------------------------
   # [07.4] Main UI Construction, System Tray & Autostart
@@ -4528,10 +5241,10 @@ X-GNOME-Autostart-enabled=true
     return self.apply_startup_lighting_buffers()
 
   def apply_startup_lighting_buffers(self, retry_count=0):
-    curr_prof = self.get_active_profile_name()
-    prof_data = self.profiles.get(curr_prof, {})
+    active_preset = self.get_active_lighting_preset_name()
+    preset_data = self.lighting_mgr.get(active_preset)
     matrix_dict = (
-        prof_data.get("matrix", {}) if isinstance(prof_data, dict) else {}
+        preset_data.get("matrix", {}) if isinstance(preset_data, dict) else {}
     )
 
     if "keyboard" in matrix_dict and matrix_dict["keyboard"]:
@@ -4618,6 +5331,37 @@ X-GNOME-Autostart-enabled=true
     save_light_btn.clicked.connect(self.save_to_disk)
     p_bar.addWidget(save_light_btn)
     card_layout.addLayout(p_bar)
+    preset_bar = QHBoxLayout()
+    preset_bar.setSpacing(8)
+    preset_lbl = QLabel("<b>LIGHTING PRESET</b>")
+    preset_lbl.setStyleSheet("border: none;")
+    preset_bar.addWidget(preset_lbl)
+
+    self.lighting_preset_combo = QComboBox()
+    self.lighting_preset_combo.setMinimumWidth(180)
+    self.lighting_preset_combo.addItems(self.lighting_mgr.get_names())
+    self.lighting_preset_combo.currentTextChanged.connect(
+        self.handle_lighting_preset_change
+    )
+    preset_bar.addWidget(self.lighting_preset_combo)
+
+    self.hold_lighting_chk = QCheckBox("Hold Lighting")
+    self.hold_lighting_chk.setToolTip(
+        "Keep the current lighting preset active when auto-switching game profiles"
+    )
+    self.hold_lighting_chk.toggled.connect(self._on_hold_lighting_toggled)
+    preset_bar.addWidget(self.hold_lighting_chk)
+
+    preset_bar.addStretch()
+
+    open_editor_btn = QPushButton("Open Lighting Editor...")
+    open_editor_btn.setStyleSheet(
+        "background-color: #222222; border: 1px solid #00ff00; color: #00ff00;"
+        " font-weight: bold; padding: 6px 14px; border-radius: 4px;"
+    )
+    open_editor_btn.clicked.connect(lambda: self.open_lighting_editor_dialog(0))
+    preset_bar.addWidget(open_editor_btn)
+    card_layout.addLayout(preset_bar)
 
     self.device_subtabs = QTabWidget()
     self.device_subtabs.setStyleSheet("""
@@ -4947,7 +5691,53 @@ X-GNOME-Autostart-enabled=true
 
     self.subtab_layouts["mouse"].addWidget(self.shared_lighting_workspace)
     self.device_subtabs.currentChanged.connect(self.on_device_subtab_changed)
-    card_layout.addWidget(self.device_subtabs)
+    preview_card = QFrame()
+    preview_card.setStyleSheet(
+        "background-color: #141414; border: 1px solid #2c2c2c; border-radius: 6px;"
+    )
+    preview_layout = QVBoxLayout(preview_card)
+    preview_layout.setContentsMargins(14, 14, 14, 14)
+    preview_layout.setSpacing(12)
+
+    hdr = QLabel("<b style='color: #00ff00;'>ACTIVE LIGHTING SCHEME PREVIEW</b>")
+    hdr.setStyleSheet("border: none;")
+    preview_layout.addWidget(hdr)
+
+    tiles_row = QHBoxLayout()
+    tiles_row.setSpacing(10)
+    self.scheme_preview_tiles = {}
+
+    for key, title in (
+        ("mouse", "Mouse"),
+        ("keyboard", "Keyboard"),
+        ("mousepad", "Mouse Pad"),
+        ("govee", "Govee Room"),
+    ):
+      tile = QFrame()
+      tile.setStyleSheet(
+          "background-color: #1c1c1c; border: 1px solid #333333; border-radius: 5px;"
+      )
+      tl = QVBoxLayout(tile)
+      tl.setContentsMargins(10, 10, 10, 10)
+      tl.setSpacing(6)
+
+      t_lbl = QLabel(f"<b>{title}</b>")
+      t_lbl.setStyleSheet("border: none; color: #ffffff;")
+      tl.addWidget(t_lbl)
+
+      canvas = DeviceSchemePreviewCanvas(key, self)
+      tl.addWidget(canvas)
+
+      mode_lbl = QLabel("Static (Custom Color)")
+      mode_lbl.setStyleSheet("border: none; color: #aaaaaa; font-size: 11px;")
+      tl.addWidget(mode_lbl)
+
+      tiles_row.addWidget(tile)
+      self.scheme_preview_tiles[key] = (canvas, mode_lbl)
+
+    preview_layout.addLayout(tiles_row)
+    card_layout.addWidget(preview_card)
+    card_layout.addStretch()
 
     self.btn_preset_mode.clicked.connect(
         lambda: self.switch_lighting_mode("preset")
@@ -4982,6 +5772,28 @@ X-GNOME-Autostart-enabled=true
 
     layout.addWidget(card)
     return tab
+
+  def open_lighting_editor_dialog(self, initial_tab: int = 0):
+    dlg = LightingEditorDialog(self, initial_tab=initial_tab)
+    dlg.exec()
+    self.refresh_scheme_preview_card()
+
+  def refresh_scheme_preview_card(self):
+    if not hasattr(self, "scheme_preview_tiles"):
+      return
+    for key in ("mouse", "keyboard", "mousepad"):
+      canvas, mode_lbl = self.scheme_preview_tiles[key]
+      st = self.device_states.get(key, {})
+      mode_lbl.setText(st.get("effect", "Static (Custom Color)"))
+      canvas.update()
+
+    if "govee" in self.scheme_preview_tiles and hasattr(self, "govee_tab"):
+      canvas, mode_lbl = self.scheme_preview_tiles["govee"]
+      count = len(self.govee_ctrl.devices)
+      mode_lbl.setText(
+          f"{count} LAN bulb(s) • {'Synced' if self.govee_tab.sync_with_profile else 'Manual'}"
+      )
+      canvas.update()
 
   def update_mode_button_styles(self, mode):
     self.lighting_mode = mode
@@ -5018,9 +5830,9 @@ X-GNOME-Autostart-enabled=true
 
     if target == "mouse":
       self.active_paint_widget = MouseZoneWidget(self.razer)
-      curr_prof = self.get_active_profile_name()
+      active_preset = self.get_active_lighting_preset_name()
       mouse_buf = (
-          self.profiles.get(curr_prof, {}).get("matrix", {}).get("mouse")
+          self.lighting_mgr.get(active_preset).get("matrix", {}).get("mouse")
       )
       if isinstance(mouse_buf, list) and len(mouse_buf) == 3:
         self.active_paint_widget.load_frame(mouse_buf)
@@ -5091,9 +5903,9 @@ X-GNOME-Autostart-enabled=true
       self.device_subtabs.setCurrentIndex(1)
       return
     self.current_target = "keyboard"
-    profile_name = self.get_active_profile_name()
-    prof_data = self.profiles.get(profile_name, {})
-    has_kb_matrix = bool(prof_data.get("matrix", {}).get("keyboard"))
+    active_preset = self.get_active_lighting_preset_name()
+    preset_data = self.lighting_mgr.get(active_preset)
+    has_kb_matrix = bool(preset_data.get("matrix", {}).get("keyboard"))
 
     if hasattr(self, "effect_combo"):
       if has_kb_matrix:
@@ -5528,9 +6340,9 @@ X-GNOME-Autostart-enabled=true
           self.lighting_stack.setCurrentIndex(1)
           self.update_mode_button_styles("matrix")
 
-        current_prof = self.get_active_profile_name()
+        active_preset = self.get_active_lighting_preset_name()
         kb_buffer = (
-            self.profiles.get(current_prof, {})
+            self.lighting_mgr.get(active_preset)
             .get("matrix", {})
             .get("keyboard", {})
         )
@@ -5897,12 +6709,12 @@ X-GNOME-Autostart-enabled=true
         return
 
       factor = current_v / 100.0
-      current_prof = self.get_active_profile_name()
+      active_preset = self.get_active_lighting_preset_name()
       kb_buffer = (
-          self.profiles.get(current_prof, {})
-          .get("matrix", {})
-          .get("keyboard", {})
-      )
+        self.lighting_mgr.get(active_preset)
+        .get("matrix", {})
+        .get("keyboard", {})
+    )
 
       if not kb_buffer:
         c1 = st["color"]
