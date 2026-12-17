@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.7
+# Version: 1.2.8
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -120,7 +120,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.7"
+__version__ = "1.2.8"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -3268,7 +3268,25 @@ class NagaSynapseApp(QWidget):
         ]
       else:
         clean_buf = raw_buf
-      matrix_out[self.current_target] = clean_buf
+      if (
+        getattr(self, "active_paint_widget", None) is not None
+        and getattr(self.active_paint_widget, "target", None) == self.current_target
+        and hasattr(self.active_paint_widget, "color_buffer")
+      ):
+        raw_buf = self.active_paint_widget.color_buffer
+        if raw_buf:
+          if isinstance(raw_buf, dict):
+            clean_buf = {
+                str(k): (v.name() if isinstance(v, QColor) else v)
+                for k, v in raw_buf.items()
+            }
+          elif isinstance(raw_buf, list):
+            clean_buf = [
+                v.name() if isinstance(v, QColor) else v for v in raw_buf
+            ]
+          else:
+            clean_buf = raw_buf
+          matrix_out[self.current_target] = clean_buf
 
     govee_out = dict(existing_env.get("govee", {}))
     if hasattr(self, "govee_tab"):
@@ -3706,22 +3724,46 @@ class NagaSynapseApp(QWidget):
         QMessageBox.critical(self, "Import Error", str(err))
 
   def create_profile(self):
-      name, ok = QInputDialog.getText(self, "New Profile", "Profile name:")
-      if not ok or not name.strip():
+    text, ok = QInputDialog.getText(self, "New Profile", "Enter profile name:")
+    if not ok or not text.strip():
         return
-      name = name.strip()
-      if name in self.profiles:
-        QMessageBox.warning(
-            self, "Duplicate Profile", f"Profile '{name}' already exists."
-        )
+
+    name = text.strip()
+    if name in self.profiles:
+        QMessageBox.warning(self, "Profile Exists", f"A profile named '{name}' already exists.")
         return
-      self.profiles[name] = {}
-      self.save_profiles()
-      if hasattr(self, "profile_combo"):
-        self.profile_combo.addItem(name)
-        self.profile_combo.setCurrentText(name)
-      elif hasattr(self, "refresh_profile_list"):
-        self.refresh_profile_list()
+
+    # 1. Create the base profile entry
+    self.profiles[name] = {
+        "aliases": [],
+        "mappings": {},
+        "lighting_preset": name,
+    }
+
+    # 2. Initialize its matching lighting preset in LightingEnvironmentManager
+    if hasattr(self, "lighting_mgr"):
+        if name not in self.lighting_mgr.environments:
+            self.lighting_mgr.environments[name] = self._build_current_lighting_payload()
+            self.lighting_mgr.save()
+
+    # 3. Persist profiles using the correct save method
+    if hasattr(self, "save_to_disk"):
+        self.save_to_disk()
+    elif hasattr(self, "save_profiles_to_disk_silent"):
+        self.save_profiles_to_disk_silent()
+
+    # 4. Refresh all profile dropdowns and select the new profile
+    if hasattr(self, "profile_dropdowns"):
+        for dd in self.profile_dropdowns:
+            dd.blockSignals(True)
+            if dd.findText(name) == -1:
+                dd.addItem(name)
+            dd.setCurrentText(name)
+            dd.blockSignals(False)
+
+    # 5. Switch the active app state to the new profile
+    if hasattr(self, "change_profile"):
+        self.change_profile(name)
 
   def rename_profile(self):
     current_prof = self.get_active_profile_name()
@@ -5837,6 +5879,7 @@ X-GNOME-Autostart-enabled=true
 
     if target == "mouse":
       self.active_paint_widget = MouseZoneWidget(self.razer)
+      self.active_paint_widget.target = target
       active_preset = self.get_active_lighting_preset_name()
       mouse_buf = (
           self.lighting_mgr.get(active_preset).get("matrix", {}).get("mouse")
@@ -5845,6 +5888,7 @@ X-GNOME-Autostart-enabled=true
         self.active_paint_widget.load_frame(mouse_buf)
     else:
       self.active_paint_widget = RazerGenieKeyboardWidget(self.razer, self)
+      self.active_paint_widget.target = target
 
     self.matrix_page_layout.addWidget(
         self.active_paint_widget, alignment=Qt.AlignmentFlag.AlignCenter
