@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.2.9] - 2026-12-17
+
+### Added
+- **Lighting Editor:** Added a standalone **Save** button beside **+ Save As** in `LightingEditorDialog` so presets can be saved incrementally without closing the editor window.
+
+### Fixed
+- **Mouse Zone Persistence:** Added `cached_mouse_buffer` synchronization across `MouseZoneWidget.flush_frame()`, `_build_current_lighting_payload()`, and `_apply_lighting_environment()` so custom 3-zone mouse colors persist across tab switches, preset changes, and restarts without reintroducing frame stutters.
+- **Startup & Fallback Mouse Color:** Fixed `paint_mouse_zones()` fallbacks in `_hw_rgb_worker()` and `apply_startup_lighting_buffers()` (plus the `UnboundLocalError` for `saved_mouse_col`) to preserve the saved static mouse color instead of resetting to default green.
+- **Keyboard Custom Editor Dark-Out:** Updated `RazerGenieKeyboardWidget` to read the active preset matrix from `lighting_mgr` instead of the legacy `profiles` dictionary, preventing the keyboard from going dark when switching to the Zone Paint Canvas screen.
+- **Profile Creation:** Fixed `create_profile()` schema keys (`bindings`, `dpi`, `aliases`, `lighting_profile`) and `lighting_mgr.save()` / `change_profile(0)` calls.
+---
+
 ## [1.2.7] - 2026-12-16
 ### Fixed
 - Replaced `f21`–`f23` in `HwdbRemapper.CHORD_TRIGGER_NAMES` with non-conflicting keys (`katakana`, `hiragana`, `henkan`) so mouse side buttons 10 and 11 no longer trigger Linux desktop touchpad toggle shortcuts.

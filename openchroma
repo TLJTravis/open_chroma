@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.8
+# Version: 1.2.9
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -120,7 +120,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.8"
+__version__ = "1.2.9"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -1779,6 +1779,14 @@ class MouseZoneWidget(QWidget):
           ok = False
         if not ok:
           logger.warning("Mouse zone flush returned False")
+
+        win = self.window()
+        if win is not None and hasattr(win, "cached_mouse_buffer"):
+          win.cached_mouse_buffer = [
+              [int(c) for c in z] for z in self.color_buffer
+          ]
+          if hasattr(win, "refresh_scheme_preview_card"):
+            win.refresh_scheme_preview_card()
     except Exception as e:
       logger.debug(f"Mouse zone flush handled: {e}")
 
@@ -2180,22 +2188,19 @@ class RazerGenieKeyboardWidget(QWidget):
     main_app = parent
     if not main_app:
       for w in QApplication.topLevelWidgets():
-        if hasattr(w, "get_active_profile_name") and hasattr(w, "profiles"):
+        if hasattr(w, "get_active_lighting_preset_name") and hasattr(w, "lighting_mgr"):
           main_app = w
           break
     if not main_app and parent:
       main_app = parent.window()
+    if hasattr(main_app, "main_app"):
+      main_app = main_app.main_app
 
-    if main_app and hasattr(main_app, "get_active_profile_name"):
-      curr_prof = main_app.get_active_profile_name()
-      if hasattr(main_app, "profiles") and curr_prof in main_app.profiles:
-        prof_data = main_app.profiles[curr_prof]
-        if (
-            isinstance(prof_data, dict)
-            and "matrix" in prof_data
-            and "keyboard" in prof_data["matrix"]
-        ):
-          self.color_buffer = dict(prof_data["matrix"]["keyboard"])
+    if main_app and hasattr(main_app, "lighting_mgr"):
+      preset_name = main_app.get_active_lighting_preset_name()
+      env_matrix = main_app.lighting_mgr.get(preset_name).get("matrix", {})
+      if isinstance(env_matrix.get("keyboard"), dict):
+        self.color_buffer = dict(env_matrix["keyboard"])
 
     layout = QVBoxLayout(self)
     layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2218,7 +2223,8 @@ class RazerGenieKeyboardWidget(QWidget):
     launch_btn.clicked.connect(self.open_editor_dialog)
     layout.addWidget(launch_btn)
 
-    QTimer.singleShot(50, self.flush_frame)
+    if self.color_buffer:
+      QTimer.singleShot(50, self.flush_frame)
 
   def open_editor_dialog(self):
     main_app = self.window()
@@ -2231,14 +2237,11 @@ class RazerGenieKeyboardWidget(QWidget):
     buffer_to_pass = {}
     if self.color_buffer:
       buffer_to_pass = dict(self.color_buffer)
-    elif main_app and curr_prof in main_app.profiles:
-      prof_data = main_app.profiles[curr_prof]
-      if (
-          isinstance(prof_data, dict)
-          and "matrix" in prof_data
-          and "keyboard" in prof_data["matrix"]
-      ):
-        buffer_to_pass = dict(prof_data["matrix"]["keyboard"])
+    elif main_app and hasattr(main_app, "lighting_mgr"):
+      preset_name = main_app.get_active_lighting_preset_name()
+      env_matrix = main_app.lighting_mgr.get(preset_name).get("matrix", {})
+      if isinstance(env_matrix.get("keyboard"), dict):
+        buffer_to_pass = dict(env_matrix["keyboard"])
 
     dialog = KeyboardEditorDialog(self.razer, buffer_to_pass, main_app)
     if dialog.exec() == 1:
@@ -2811,6 +2814,7 @@ class LightingEditorDialog(QDialog):
     preset_bar.addWidget(self.preset_combo)
 
     for label, slot in (
+        ("Save", self._save),
         ("+ Save As", self._save_as),
         ("Rename", self._rename),
         ("Delete", self._delete),
@@ -2851,6 +2855,10 @@ class LightingEditorDialog(QDialog):
 
   def _on_preset_changed(self, name: str):
     self.main_app.handle_lighting_preset_change(name)
+
+  def _save(self):
+    self.main_app.save_to_disk()
+    self._sync_combo()
 
   def _save_as(self):
     self.main_app.save_as_lighting_preset()
@@ -2911,6 +2919,7 @@ class NagaSynapseApp(QWidget):
     self._game_window_open_since = None
     self._stopped_for_current_session = False
     self._cached_openrazer_kbd = None
+    self.cached_mouse_buffer = None
 
     self.shutdown_event = threading.Event()
     self.profiles = self.load_profiles()
@@ -3287,6 +3296,10 @@ class NagaSynapseApp(QWidget):
           else:
             clean_buf = raw_buf
           matrix_out[self.current_target] = clean_buf
+          matrix_out[self.current_target] = clean_buf
+
+    if getattr(self, "cached_mouse_buffer", None):
+      matrix_out["mouse"] = [list(z) for z in self.cached_mouse_buffer]
 
     govee_out = dict(existing_env.get("govee", {}))
     if hasattr(self, "govee_tab"):
@@ -3513,6 +3526,7 @@ class NagaSynapseApp(QWidget):
       ):
         self.active_paint_widget.load_frame(mouse_buffer)
     else:
+      self.cached_mouse_buffer = None
       default_mouse_buf = [
           list(DEFAULT_SCROLL_RGB),
           list(DEFAULT_LOGO_RGB),
@@ -3542,7 +3556,14 @@ class NagaSynapseApp(QWidget):
           elif hasattr(self.razer, "set_mouse_zones"):
             self.razer.set_mouse_zones(scroll_rgb, logo_rgb, keypad_rgb)
         elif hasattr(self.razer, "paint_mouse_zones"):
-          self.razer.paint_mouse_zones()
+          saved_mouse_col = self.device_states.get("mouse", {}).get("color")
+          if isinstance(saved_mouse_col, QColor) and saved_mouse_col.isValid():
+            rgb = (
+                saved_mouse_col.red(),
+                saved_mouse_col.green(),
+                saved_mouse_col.blue(),
+            )
+            self.razer.paint_mouse_zones(rgb, rgb, rgb)
 
       threading.Thread(target=_hw_rgb_worker, daemon=True).start()
 
@@ -3726,44 +3747,42 @@ class NagaSynapseApp(QWidget):
   def create_profile(self):
     text, ok = QInputDialog.getText(self, "New Profile", "Enter profile name:")
     if not ok or not text.strip():
-        return
+      return
 
     name = text.strip()
     if name in self.profiles:
-        QMessageBox.warning(self, "Profile Exists", f"A profile named '{name}' already exists.")
-        return
+      QMessageBox.warning(
+          self, "Profile Exists", f"A profile named '{name}' already exists."
+      )
+      return
 
-    # 1. Create the base profile entry
+    # 1. Create the base profile entry with the expected schema
+    base = name.lower().replace(" ", "")
     self.profiles[name] = {
-        "aliases": [],
-        "mappings": {},
-        "lighting_preset": name,
+        "bindings": {},
+        "dpi": 1800,
+        "aliases": [base + ".exe", base, name.lower()],
+        "lighting_profile": name,
     }
 
     # 2. Initialize its matching lighting preset in LightingEnvironmentManager
     if hasattr(self, "lighting_mgr"):
-        if name not in self.lighting_mgr.environments:
-            self.lighting_mgr.environments[name] = self._build_current_lighting_payload()
-            self.lighting_mgr.save()
+      if name not in self.lighting_mgr.environments:
+        self.lighting_mgr.save(name, self._build_current_lighting_payload())
 
-    # 3. Persist profiles using the correct save method
-    if hasattr(self, "save_to_disk"):
-        self.save_to_disk()
-    elif hasattr(self, "save_profiles_to_disk_silent"):
-        self.save_profiles_to_disk_silent()
-
-    # 4. Refresh all profile dropdowns and select the new profile
+    # 3. Refresh all profile dropdowns and select the new profile
     if hasattr(self, "profile_dropdowns"):
-        for dd in self.profile_dropdowns:
-            dd.blockSignals(True)
-            if dd.findText(name) == -1:
-                dd.addItem(name)
-            dd.setCurrentText(name)
-            dd.blockSignals(False)
+      for dd in self.profile_dropdowns:
+        dd.blockSignals(True)
+        if dd.findText(name) == -1:
+          dd.addItem(name)
+        dd.setCurrentText(name)
+        dd.blockSignals(False)
 
-    # 5. Switch the active app state to the new profile
-    if hasattr(self, "change_profile"):
-        self.change_profile(name)
+    # 4. Switch active state & persist
+    self.update_tray_profile_menu()
+    self.change_profile(0)
+    self.save_to_disk()
 
   def rename_profile(self):
     current_prof = self.get_active_profile_name()
@@ -5313,7 +5332,14 @@ X-GNOME-Autostart-enabled=true
       except Exception as e:
         logger.error(f"Startup mouse lighting sync error: {e}")
     elif hasattr(self.razer, "paint_mouse_zones"):
-      self.razer.paint_mouse_zones()
+      saved_mouse_col = self.device_states.get("mouse", {}).get("color")
+      if isinstance(saved_mouse_col, QColor) and saved_mouse_col.isValid():
+        rgb = (
+            saved_mouse_col.red(),
+            saved_mouse_col.green(),
+            saved_mouse_col.blue(),
+        )
+        self.razer.paint_mouse_zones(rgb, rgb, rgb)
 
   def build_lighting_tab(self):
     tab = QWidget()
