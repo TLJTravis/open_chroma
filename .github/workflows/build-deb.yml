@@ -25,7 +25,6 @@ jobs:
             libdbus-1-dev \
             pkg-config \
             build-essential \
-            dpkg-deb
 
       - name: Build Standalone Executable
         run: |
