@@ -1,4 +1,4 @@
-name: Build OpenChroma Executable
+name: Build OpenChroma Release (.deb & Executable)
 
 on:
   push:
@@ -24,16 +24,59 @@ jobs:
             python3-dbus \
             libdbus-1-dev \
             pkg-config \
-            build-essential
+            build-essential \
+            dpkg-deb
 
       - name: Build Standalone Executable
         run: |
           pip install pyinstaller openrgb-python --break-system-packages
           pyinstaller --name openchroma --onefile --windowed --add-data "assets:assets" --add-data "scripts:scripts" openchroma
 
-      - name: Create Release and Upload Binary
+      - name: Build .deb Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG_DIR="openchroma_${VERSION}_amd64"
+          mkdir -p "${PKG_DIR}/DEBIAN" \
+                   "${PKG_DIR}/usr/bin" \
+                   "${PKG_DIR}/usr/share/openchroma/assets" \
+                   "${PKG_DIR}/usr/share/openchroma/scripts" \
+                   "${PKG_DIR}/usr/share/applications"
+
+          cp dist/openchroma "${PKG_DIR}/usr/bin/openchroma"
+          chmod 755 "${PKG_DIR}/usr/bin/openchroma"
+
+          cp -r assets/* "${PKG_DIR}/usr/share/openchroma/assets/" || true
+          cp -r scripts/* "${PKG_DIR}/usr/share/openchroma/scripts/" || true
+
+          cat <<EOF > "${PKG_DIR}/DEBIAN/control"
+          Package: openchroma
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: openrazer-meta, python3-pyqt6, python3-evdev, python3-dbus, python3-xlib, xdotool
+          Maintainer: TJ Travis <tljtravis@gmail.com>
+          Description: OpenChroma Controls - Linux RGB lighting and peripheral manager for Razer and Govee LAN devices.
+          EOF
+
+          cat <<EOF > "${PKG_DIR}/usr/share/applications/openchroma.desktop"
+          [Desktop Entry]
+          Name=OpenChroma Controls
+          Comment=Linux RGB lighting and peripheral manager for Razer and Govee LAN devices
+          Exec=/usr/bin/openchroma
+          Icon=/usr/share/openchroma/assets/OpenChroma.png
+          Terminal=false
+          Type=Application
+          Categories=Utility;Settings;HardwareSettings;
+          EOF
+
+          dpkg-deb --build --root-owner-group "${PKG_DIR}"
+
+      - name: Create Release and Upload Artifacts
         uses: softprops/action-gh-release@v1
         with:
-          files: dist/openchroma
+          files: |
+            dist/openchroma
+            openchroma_*.deb
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

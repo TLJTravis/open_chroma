@@ -395,7 +395,7 @@ class RazerBackend:
                         break
                     time.sleep(0.1)
             except Exception as e:
-                logger.debug("OpenRGB autostart attempt failed: %s", e)
+                logger.warning("OpenRGB connection failed: %s", e)
                 return None
 
         if not self._port_open():
@@ -729,6 +729,7 @@ class RazerBackend:
         self._mouse_zones = (scroll, logo, left, r_rgb)
         client = self._ensure_rgb_client(force_start=True)
         if client is None or RGBColor is None:
+            logger.warning("set_mouse_zones: client=%s RGBColor=%s", client, RGBColor)
             return False
         try:
             devices = getattr(client, "devices", None) or []
@@ -743,6 +744,7 @@ class RazerBackend:
                     mouse_dev = d
                     break
             if mouse_dev is None:
+                logger.warning("set_mouse_zones: no mouse found in %s", [getattr(d, 'name', '?') for d in devices])
                 return False
 
             self._select_rgb_mouse_mode(mouse_dev)

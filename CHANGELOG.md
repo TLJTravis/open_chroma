@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profile Creation:** Fixed `create_profile()` schema keys (`bindings`, `dpi`, `aliases`, `lighting_profile`) and `lighting_mgr.save()` / `change_profile(0)` calls.
 ---
 
+## [1.3.0] - 2026-12-21
+
+### Fixed
+- **Safe HID Driver Rebinding (`ensure_device_drivers`):** Added a `/sys/bus/hid/drivers/{driver_type}` check before unbinding Razer devices from `hid-generic`/`hid` so mice and keyboards are never left unresponsive if OpenRazer kernel drivers (`razermouse`, `razerkbd`, `razeraccessory`) aren't loaded. Batched all needed rebinds into a single `pkexec` prompt instead of prompting once per HID interface.
+- **OpenRGB Connection Diagnostics (`razer_backend.py`):** Upgraded OpenRGB connection failure logging from `DEBUG` to `WARNING` and logged explicit client/device states in `set_mouse_zones()` so missing `openrgb-python` installs or connection issues surface immediately instead of failing silently.
+---
+
 ## [1.2.7] - 2026-12-16
 ### Fixed
 - Replaced `f21`–`f23` in `HwdbRemapper.CHORD_TRIGGER_NAMES` with non-conflicting keys (`katakana`, `hiragana`, `henkan`) so mouse side buttons 10 and 11 no longer trigger Linux desktop touchpad toggle shortcuts.

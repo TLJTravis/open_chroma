@@ -35,9 +35,17 @@ OpenChroma automatically chooses the lowest-latency backend for each profile:
 
 ## 🚀 Installation
 
+### Prerequisites (Required for Razer Lighting & Detection)
+OpenChroma relies on **OpenRazer** kernel drivers (`razermouse`, `razerkbd`, `razeraccessory`) and **OpenRGB** (`openrgb-python` + the OpenRGB server) for hardware control:
+* **OpenRazer:** Required for device detection, DPI, polling rate, and static/matrix lighting.
+* **OpenRGB:** Required for per-zone mouse lighting (Scroll Wheel, Logo, Keypad).
+
+---
+
 ### Option 1: Install via `.deb` Package (Recommended for Ubuntu, Debian & Linux Mint)
-1. Download the latest `.deb` package from the **[Releases](../../releases)** page.
-2. Double-click the downloaded file to install it with your system package manager, or run:
+1. Download the latest `.deb` file from the **[Releases](../../releases)** page.
+   *(If a release also includes a standalone executable with no file extension, prefer the `.deb` package so system dependencies are installed automatically.)*
+2. Double-click the `.deb` file to install it with your system package manager, or run:
    ```bash
    sudo apt install ./openchroma*.deb
    ```
@@ -45,13 +53,26 @@ OpenChroma automatically chooses the lowest-latency backend for each profile:
 
 ---
 
-### Option 2: Run or Install from Source
+### Option 2: Run Standalone Executable (No `.deb`)
+If you download the extensionless standalone executable from the **[Releases](../../releases)** page, install OpenRazer and `openrgb-python` first so your Razer devices are recognized cleanly:
+```bash
+sudo apt update
+sudo apt install -y openrazer-meta python3-pip
+pip install --user --break-system-packages openrgb-python
+sudo gpasswd -a $USER plugdev
+```
+*(Log out and back in—or reboot—after adding your user to `plugdev`.)*
 
-#### 1. Install System Dependencies
+---
+
+### Option 3: Run or Install from Source
+
+#### 1. Install System & Python Dependencies
 **Ubuntu / Debian / Linux Mint:**
 ```bash
 sudo apt update
 sudo apt install -y python3-pyqt6 python3-evdev python3-dbus python3-xlib xdotool openrazer-meta flatpak python3-pip desktop-file-utils libglib2.0-bin
+pip install --user --break-system-packages openrgb-python
 ```
 
 #### 2. Ensure Your User Has Device Permissions
@@ -65,30 +86,5 @@ sudo gpasswd -a $USER plugdev
 ```bash
 git clone [https://github.com/TLJTravis/open_chroma.git](https://github.com/TLJTravis/open_chroma.git)
 cd open_chroma
-python3 main.py
+python3 openchroma
 ```
-
----
-
-## 📁 Where Are My Profiles Saved?
-
-All of your custom lighting setups, button mappings, learned app aliases, and Govee room device settings are saved locally (with automatic 3-slot `.bak` rotation) in:
-```text
-~/.config/naga_profiles.json
-```
-Updating or reinstalling OpenChroma will never overwrite your personal profiles.
-
----
-
-## 🤝 Acknowledgments
-
-* Built on top of the open-source **[OpenRazer](https://github.com/openrazer/openrazer)** drivers and daemon for Linux Razer hardware support.
-* Utilizes **[OpenRGB](https://openrgb.org/)** SDK capabilities for multi-zone and per-LED lighting control.
-* Supports local UDP LAN control for **[Govee](https://www.govee.com/)** smart lighting devices.
-
----
-
-## 📄 License
-
-This project is open-source software. See the `LICENSE` file in this repository for full details.
-````[cite: 4]

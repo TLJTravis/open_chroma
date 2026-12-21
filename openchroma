@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.2.9
+# Version: 1.3.0
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -120,7 +120,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.2.9"
+__version__ = "1.3.0"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -810,6 +810,7 @@ class LightingEnvironmentManager:
 
 def ensure_device_drivers():
   try:
+    rebind_cmds = []
     for hid_path in glob.glob("/sys/bus/hid/devices/0003:1532:*"):
       driver_link = os.path.join(hid_path, "driver")
       if not os.path.lexists(driver_link):
@@ -830,13 +831,26 @@ def ensure_device_drivers():
       ):
         driver_type = "razeraccessory"
 
-      cmd = (
+      # Never unbind hid-generic/hid if the target OpenRazer driver isn't loaded
+      if not os.path.isdir(f"/sys/bus/hid/drivers/{driver_type}"):
+        logger.warning(
+            "Skipping rebind for %s: OpenRazer driver '%s' is not loaded.",
+            device_id,
+            driver_type,
+        )
+        continue
+
+      rebind_cmds.append(
           f"echo '{device_id}' >"
           f" /sys/bus/hid/drivers/{current_driver}/unbind 2>/dev/null;"
           f" echo '{device_id}' > /sys/bus/hid/drivers/{driver_type}/bind"
           " 2>/dev/null"
       )
-      subprocess.run(["pkexec", "sh", "-c", cmd], check=False)
+
+    if rebind_cmds:
+      subprocess.run(
+          ["pkexec", "sh", "-c", "; ".join(rebind_cmds)], check=False
+      )
   except Exception as e:
     logger.error(f"Failed to bind device drivers: {e}")
 
@@ -1781,12 +1795,13 @@ class MouseZoneWidget(QWidget):
           logger.warning("Mouse zone flush returned False")
 
         win = self.window()
-        if win is not None and hasattr(win, "cached_mouse_buffer"):
-          win.cached_mouse_buffer = [
+        main_app = getattr(win, "main_app", win)
+        if main_app is not None and hasattr(main_app, "cached_mouse_buffer"):
+          main_app.cached_mouse_buffer = [
               [int(c) for c in z] for z in self.color_buffer
           ]
-          if hasattr(win, "refresh_scheme_preview_card"):
-            win.refresh_scheme_preview_card()
+          if hasattr(main_app, "refresh_scheme_preview_card"):
+            main_app.refresh_scheme_preview_card()
     except Exception as e:
       logger.debug(f"Mouse zone flush handled: {e}")
 
@@ -1968,6 +1983,20 @@ class KeyboardEditorDialog(QDialog):
     self.spectrum.setFixedHeight(65)
     self.spectrum.colorSelected.connect(self.on_color_picked)
     gamut_layout.addWidget(self.spectrum)
+
+    hex_row = QHBoxLayout()
+    hex_row.addWidget(QLabel("Hex:"))
+    self.hex_input = QLineEdit(self.current_color.name())
+    self.hex_input.setFixedWidth(85)
+    self.hex_input.returnPressed.connect(self.apply_hex_color)
+    hex_row.addWidget(self.hex_input)
+
+    apply_hex_btn = QPushButton("Apply")
+    apply_hex_btn.setFixedHeight(26)
+    apply_hex_btn.clicked.connect(self.apply_hex_color)
+    hex_row.addWidget(apply_hex_btn)
+    hex_row.addStretch()
+    gamut_layout.addLayout(hex_row)
 
     top_control_layout.addWidget(gamut_card, stretch=1)
     main_layout.addLayout(top_control_layout)
@@ -2396,6 +2425,126 @@ class GoveeLANController(QObject):
       if dev.get("enabled", True):
         self.set_color(dev["ip"], r, g, b)
 
+#---------------------------------------------------------------------------------------------------------------------------------------------
+#-------GOVEE MONITOR SCREEN EDGE LIGHTING DETECTOR
+#---------------------------------------------------------------------------------------------------------------------------------------------
+
+try:
+  import mss
+  HAS_MSS = True
+except ImportError:
+  mss = None
+  HAS_MSS = False
+
+
+class ScreenEdgeSampler:
+  """Lightweight background screen-edge RGB sampler for Govee LAN streaming."""
+
+  def __init__(
+      self,
+      govee_ctrl: GoveeLANController,
+      target_ip: Optional[str] = None,
+      monitor_index: int = 1,
+      fps: int = 15,
+      edge_thickness_pct: float = 0.08,
+      smoothing: float = 0.35,
+  ):
+    self.ctrl = govee_ctrl
+    self.target_ip = target_ip  # None = broadcast to all enabled Govee devices
+    self.monitor_index = monitor_index
+    self.interval = 1.0 / max(1, min(30, int(fps)))
+    self.edge_pct = max(0.02, min(0.25, float(edge_thickness_pct)))
+    self.smoothing = max(0.0, min(0.95, float(smoothing)))
+
+    self._stop_event = threading.Event()
+    self._thread: Optional[threading.Thread] = None
+    self._last_rgb = (0, 0, 0)
+
+  @property
+  def is_running(self) -> bool:
+    return self._thread is not None and self._thread.is_alive()
+
+  def start(self) -> bool:
+    if not HAS_MSS:
+      logger.warning("ScreenEdgeSampler requires 'mss' (pip install mss).")
+      return False
+    if self.is_running:
+      return True
+    self._stop_event.clear()
+    self._thread = threading.Thread(
+        target=self._loop, name="OpenChromaScreenSampler", daemon=True
+    )
+    self._thread.start()
+    return True
+
+  def stop(self) -> None:
+    self._stop_event.set()
+    self._thread = None
+
+  def _avg_region(self, sct, region: dict, step: int = 8) -> tuple[int, int, int]:
+    """Subsamples a small strip directly from BGRA bytes to avoid numpy overhead."""
+    img = sct.grab(region)
+    raw = img.raw  # BGRA bytes
+    w, h = img.width, img.height
+    r_sum = g_sum = b_sum = count = 0
+
+    for y in range(0, h, step):
+      row_off = y * w * 4
+      for x in range(0, w, step):
+        idx = row_off + x * 4
+        b_sum += raw[idx]
+        g_sum += raw[idx + 1]
+        r_sum += raw[idx + 2]
+        count += 1
+
+    if count == 0:
+      return (0, 0, 0)
+    return (r_sum // count, g_sum // count, b_sum // count)
+
+  def _loop(self) -> None:
+    with mss.mss() as sct:
+      mons = sct.monitors
+      mon = mons[self.monitor_index] if self.monitor_index < len(mons) else mons[1]
+      mx, my, mw, mh = mon["left"], mon["top"], mon["width"], mon["height"]
+      edge_h = max(8, int(mh * self.edge_pct))
+      edge_w = max(8, int(mw * self.edge_pct))
+
+      strips = (
+          {"left": mx, "top": my, "width": mw, "height": edge_h},                # Top
+          {"left": mx, "top": my + mh - edge_h, "width": mw, "height": edge_h},  # Bottom
+          {"left": mx, "top": my, "width": edge_w, "height": mh},                # Left
+          {"left": mx + mw - edge_w, "top": my, "width": edge_w, "height": mh},  # Right
+      )
+
+      while not self._stop_event.is_set():
+        t0 = time.monotonic()
+        try:
+          samples = [self._avg_region(sct, reg, step=10) for reg in strips]
+          r = sum(c[0] for c in samples) // len(samples)
+          g = sum(c[1] for c in samples) // len(samples)
+          b = sum(c[2] for c in samples) // len(samples)
+
+          # Exponential smoothing prevents jarring flicker
+          a = 1.0 - self.smoothing
+          lr, lg, lb = self._last_rgb
+          sr = int(lr + (r - lr) * a)
+          sg = int(lg + (g - lg) * a)
+          sb = int(lb + (b - lb) * a)
+
+          if (sr, sg, sb) != self._last_rgb:
+            self._last_rgb = (sr, sg, sb)
+            if self.target_ip:
+              self.ctrl.set_color(self.target_ip, sr, sg, sb)
+            else:
+              self.ctrl.set_all_color(sr, sg, sb)
+        except Exception as exc:
+          logger.debug("ScreenEdgeSampler frame error: %s", exc)
+
+        elapsed = time.monotonic() - t0
+        sleep_time = self.interval - elapsed
+        if sleep_time > 0:
+          self._stop_event.wait(sleep_time)
+#---------------------------------------------------------------------------------------------------------------------------------------------
 
 class GoveeRoomWidget(QWidget):
   def __init__(self, controller: GoveeLANController, parent=None):
@@ -2540,6 +2689,14 @@ class GoveeRoomWidget(QWidget):
     elif hasattr(main_win, "refresh_scheme_preview_card"):
       main_win.refresh_scheme_preview_card()
 
+  def _get_main_app(self):
+    win = self.window()
+    if hasattr(win, "main_app"):
+      return win.main_app
+    if hasattr(win, "parent") and win.parent() and hasattr(win.parent(), "_get_default_profile_dict"):
+      return win.parent()
+    return win
+
   def _rename_device(self, dev: dict):
     current_name = dev.get("name", dev["ip"])
     new_name, ok = QInputDialog.getText(
@@ -2551,7 +2708,7 @@ class GoveeRoomWidget(QWidget):
       self._rebuild_device_cards(list(self.ctrl.devices.values()))
 
   def _persist_govee_devices(self):
-    main_app = self.window()
+    main_app = self._get_main_app()
     if main_app and hasattr(main_app, "_get_default_profile_dict"):
       default_prof = main_app._get_default_profile_dict()
       default_prof["govee_devices"] = dict(self.ctrl.devices)
@@ -2575,7 +2732,7 @@ class GoveeRoomWidget(QWidget):
       if dev.get("enabled", True):
         self.ctrl.set_brightness(dev["ip"], val)
 
-    main_app = self.window()
+    main_app = self._get_main_app()
     if main_app and hasattr(main_app, "_get_default_profile_dict"):
       main_app._get_default_profile_dict()["govee_brightness"] = int(val)
 
@@ -3097,12 +3254,12 @@ class NagaSynapseApp(QWidget):
     if should_ignore_window(window_title, " ".join(class_tokens)):
       return
 
-    proc_info = self._inspect_window_process(win_id)
-    tokens = list(dict.fromkeys(
-        class_tokens
-        + proc_info["exe_names"]
-        + ([proc_info["steam_app_id"]] if proc_info["steam_app_id"] else [])
-    ))
+      proc_info = self._inspect_window_process(win_id)
+      tokens = list(dict.fromkeys(
+          class_tokens
+          + proc_info["exe_names"]
+          + ([proc_info["steam_app_id"]] if proc_info["steam_app_id"] else [])
+      ))
     clean_title = window_title.strip().lower()
     if len(clean_title) > 3 and "openchroma" not in clean_title:
       tokens.append(clean_title)
@@ -3281,22 +3438,21 @@ class NagaSynapseApp(QWidget):
         getattr(self, "active_paint_widget", None) is not None
         and getattr(self.active_paint_widget, "target", None) == self.current_target
         and hasattr(self.active_paint_widget, "color_buffer")
-      ):
+    ):
         raw_buf = self.active_paint_widget.color_buffer
-        if raw_buf:
-          if isinstance(raw_buf, dict):
-            clean_buf = {
-                str(k): (v.name() if isinstance(v, QColor) else v)
-                for k, v in raw_buf.items()
-            }
-          elif isinstance(raw_buf, list):
-            clean_buf = [
-                v.name() if isinstance(v, QColor) else v for v in raw_buf
-            ]
-          else:
-            clean_buf = raw_buf
-          matrix_out[self.current_target] = clean_buf
-          matrix_out[self.current_target] = clean_buf
+      if raw_buf:
+        if isinstance(raw_buf, dict):
+          clean_buf = {
+              str(k): (v.name() if isinstance(v, QColor) else v)
+              for k, v in raw_buf.items()
+          }
+        elif isinstance(raw_buf, list):
+          clean_buf = [
+              v.name() if isinstance(v, QColor) else v for v in raw_buf
+          ]
+        else:
+          clean_buf = raw_buf
+        matrix_out[self.current_target] = clean_buf
 
     if getattr(self, "cached_mouse_buffer", None):
       matrix_out["mouse"] = [list(z) for z in self.cached_mouse_buffer]
@@ -5906,10 +6062,13 @@ X-GNOME-Autostart-enabled=true
     if target == "mouse":
       self.active_paint_widget = MouseZoneWidget(self.razer)
       self.active_paint_widget.target = target
-      active_preset = self.get_active_lighting_preset_name()
-      mouse_buf = (
-          self.lighting_mgr.get(active_preset).get("matrix", {}).get("mouse")
-      )
+      if getattr(self, "cached_mouse_buffer", None):
+        mouse_buf = self.cached_mouse_buffer
+      else:
+        active_preset = self.get_active_lighting_preset_name()
+        mouse_buf = (
+            self.lighting_mgr.get(active_preset).get("matrix", {}).get("mouse")
+        )
       if isinstance(mouse_buf, list) and len(mouse_buf) == 3:
         self.active_paint_widget.load_frame(mouse_buf)
     else:
