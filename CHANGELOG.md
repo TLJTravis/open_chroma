@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.3.1] - 2026-12-22
+
+### Fixed
+- **Cross-Device Matrix Leakage (`_build_current_lighting_payload`):** Fixed a logic error where `active_paint_widget.color_buffer` was read before verifying `paint_widget.target == self.current_target`, preventing keyboard matrix keymaps (e.g., `Esc`, `F1`–`F4`) from being written into the `"mousepad"` entry of `lighting_environments.json` when saving profiles from another device tab.
+- **Version Bump & System Sync:** Updated `__version__` and header metadata to `1.3.1` across both local source and `/usr/share/openchroma/`.
+---
+
 ## [1.2.9] - 2026-12-17
 
 ### Added
