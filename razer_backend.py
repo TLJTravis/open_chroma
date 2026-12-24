@@ -774,6 +774,7 @@ class RazerBackend:
             mouse_dev.set_colors(colors)
             self._commit_rgb_device(mouse_dev)
             return True
-        except Exception as e:
-            logger.warning("set_mouse_zones failed: %s", e)
+        except Exception as err:
+            logger.warning("set_mouse_zones failed (%s): %r", type(err).__name__, err)
+            self._rgb_client = None
             return False

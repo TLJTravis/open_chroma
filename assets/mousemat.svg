@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
+  <defs>
+    
+    <filter id="rgbGlow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="3.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    
+    <pattern id="matTexture" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#181a1c" />
+      <path d="M0 0h2v2H0zM2 2h2v2H2z" fill="#1d2023" opacity="0.55" />
+    </pattern>
+
+    
+    <linearGradient id="cableBox" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c2f33" />
+      <stop offset="50%" stop-color="#191b1e" />
+      <stop offset="100%" stop-color="#0e0f11" />
+    </linearGradient>
+
+    <linearGradient id="cordGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#111214" />
+      <stop offset="50%" stop-color="#2b2e33" />
+      <stop offset="100%" stop-color="#111214" />
+    </linearGradient>
+  </defs>
+
+  
+  <rect x="176" y="0" width="8" height="28" fill="url(#cordGrad)" />
+  <rect x="174" y="18" width="12" height="12" rx="2" fill="#1c1e21" stroke="#2f3237" stroke-width="0.6" />
+
+  
+  <rect x="20" y="32" width="320" height="172" rx="14" ry="14" fill="none" stroke="#00ff66" stroke-width="3.5" filter="url(#rgbGlow)" opacity="0.9" />
+
+  
+  <rect x="21" y="33" width="318" height="170" rx="13" ry="13" fill="url(#matTexture)" stroke="#00ff66" stroke-width="1.6" />
+
+  
+  <rect x="22" y="34" width="316" height="168" rx="12" ry="12" fill="none" stroke="#ffffff" stroke-width="0.5" opacity="0.08" />
+
+  
+  <rect x="152" y="25" width="56" height="18" rx="5" ry="5" fill="url(#cableBox)" stroke="#383c42" stroke-width="1" />
+  <rect x="160" y="27" width="40" height="2" rx="1" fill="#4f545c" opacity="0.45" />
+
+  
+  <g transform="translate(298, 168) scale(0.85)" filter="url(#rgbGlow)">
+    <circle cx="0" cy="4" r="10.5" fill="none" stroke="#00ff66" stroke-width="2" opacity="0.85" />
+    
+    <path d="M 0 -22 L 5 -3 L 0 -7 L -5 -3 Z" fill="#181a1c" stroke="#00ff66" stroke-width="1.8" stroke-linejoin="round" />
+    
+    <path d="M -20 15 L -3 2 L -7 7 L -2 10 Z" fill="#181a1c" stroke="#00ff66" stroke-width="1.8" stroke-linejoin="round" />
+    
+    <path d="M 20 15 L 2 10 L 7 7 L 3 2 Z" fill="#181a1c" stroke="#00ff66" stroke-width="1.8" stroke-linejoin="round" />
+    
+    <path d="M -16 14 Q 0 18 16 14" fill="none" stroke="#00ff66" stroke-width="1.6" opacity="0.75" />
+  </g>
+</svg>

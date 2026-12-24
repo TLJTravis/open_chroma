@@ -15,6 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean process signal handling (`SIGINT`/`SIGTERM`).
 ---
 
+## [1.3.2] - 2026-12-24
+
+### Added
+- **Original Custom Mouse SVG Assets (`mmomouse.svg`, `gamingmouse.svg`):** Added custom top-down mouse silhouettes based on the Razer Naga design—with a 4-button side keypad column for MMO mice and a clean side-profile variant for standard gaming mice—stored in `assets/` and deployed to `/usr/share/openchroma/assets/`.
+- **Dynamic SVG Tinting & Glow (`_paint_mouse`):** Replaced the procedural mouse preview with `QSvgRenderer` rendering that dynamically tints the scroll wheel (`#00ff01`), palm logo (`#00ff02`), and side keypad (`#00ff03`) from the active preset or custom zone buffer, paired with a soft radial glow behind the palm emblem.
+- **Auto-Scaling Keyboard Preview (`_paint_keyboard`):** Updated the keyboard preview canvas to read detected matrix dimensions (`_get_keyboard_matrix_dims()`) and proportionally scale the chassis silhouette for full-size (≥20 cols), TKL/75% (16–19 cols), and compact/60% (<16 cols) layouts, with a subtle ambient underglow.
+
+### Changed
+- **Govee Bulb Preview Polish (`_paint_govee`):** Centered a soft radial glow (`QRadialGradient`) over the Govee bulb dome with dynamic tinting from the active room color.
+
+### Fixed
+- **Missing PyQt6 Gradient Imports:** Added `QPointF` to `PyQt6.QtCore` and `QRadialGradient` to `PyQt6.QtGui` imports in `openchroma` to resolve the blank Govee bulbs preview frame.
+---
+
 ## [1.3.1] - 2026-12-22
 
 ### Fixed

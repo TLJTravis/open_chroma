@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.3.1
+# Version: 1.3.2
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -47,7 +47,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, "/usr/share/openchroma")
 
-from PyQt6.QtCore import QObject, QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QByteArray, QObject, QPoint, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -58,7 +58,9 @@ from PyQt6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QRadialGradient,
 )
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -91,9 +93,12 @@ from PyQt6.QtWidgets import (
 
 try:
   import dbus
+  from dbus.mainloop.glib import DBusGMainLoop
 
+  DBusGMainLoop(set_as_default=True)
   HAS_DBUS = True
 except ImportError:
+  DBusGMainLoop = None
   HAS_DBUS = False
 
 try:
@@ -120,7 +125,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -2798,43 +2803,125 @@ class DeviceSchemePreviewCanvas(QWidget):
       base = self._qcolor(st.get("color", "#00ff00"))
       c_scroll = c_logo = c_side = base
 
-    cx, cy = w // 2, h // 2
-    mw, mh = 54, 92
-    x0, y0 = cx - mw // 2, cy - mh // 2
+    is_mmo = bool(getattr(self.main_app, "is_mmo_mouse", False))
+    svg_name = "mmomouse.svg" if is_mmo else "gamingmouse.svg"
+    cache_attr = f"_mouse_svg_template_{svg_name}"
 
-    # Mouse shell silhouette
-    painter.setPen(QPen(QColor("#4a4a4a"), 1.5))
-    painter.setBrush(QColor("#1e1e1e"))
-    painter.drawRoundedRect(x0, y0, mw, mh, 22, 26)
+    svg_path = get_asset_path(svg_name)
+    svg_template = getattr(self, cache_attr, None)
+    if svg_template is None and os.path.exists(svg_path):
+      try:
+        with open(svg_path, "r", encoding="utf-8") as f:
+          svg_template = f.read()
+        setattr(self, cache_attr, svg_template)
+      except OSError:
+        svg_template = ""
+        setattr(self, cache_attr, "")
 
-    # Side thumb grid glow
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(c_side)
-    painter.drawRoundedRect(x0 + 4, y0 + 30, 8, 28, 3, 3)
+    renderer = None
+    if svg_template:
+      tinted = (
+          svg_template
+          .replace("#00ff01", c_scroll.name())
+          .replace("#00ff02", c_logo.name())
+          .replace("#00ff03", c_side.name())
+      )
+      renderer = QSvgRenderer(QByteArray(tinted.encode("utf-8")))
 
-    # Scroll wheel glow
-    painter.setBrush(c_scroll)
-    painter.drawRoundedRect(cx - 4, y0 + 14, 8, 18, 3, 3)
+    max_w = w - 16
+    max_h = h - 10
+    scale = min(max_w / 220.0, max_h / 260.0)
+    draw_w = int(220.0 * scale)
+    draw_h = int(260.0 * scale)
+    ox = (w - draw_w) // 2
+    oy = (h - draw_h) // 2
 
-    # Palm logo glow
-    painter.setBrush(c_logo)
-    painter.drawEllipse(cx - 8, y0 + 54, 16, 16)
+    if renderer is not None and renderer.isValid():
+      # Soft radial glow behind the palm emblem
+      glow_cx = w / 2.0
+      glow_cy = oy + draw_h * 0.72
+      glow_r = draw_w * 0.45
+      grad = QRadialGradient(glow_cx, glow_cy, glow_r)
+      c_center = QColor(c_logo)
+      c_center.setAlpha(75)
+      c_edge = QColor(c_logo)
+      c_edge.setAlpha(0)
+      grad.setColorAt(0.0, c_center)
+      grad.setColorAt(1.0, c_edge)
+
+      painter.save()
+      painter.setPen(Qt.PenStyle.NoPen)
+      painter.setBrush(grad)
+      painter.drawEllipse(QPointF(glow_cx, glow_cy), glow_r, glow_r)
+      painter.restore()
+
+      pixmap = QPixmap(draw_w, draw_h)
+      pixmap.fill(Qt.GlobalColor.transparent)
+      pm_painter = QPainter(pixmap)
+      pm_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+      renderer.render(pm_painter, QRectF(0, 0, draw_w, draw_h))
+      pm_painter.end()
+      painter.drawPixmap(ox, oy, pixmap)
+    else:
+      # Fallback silhouette
+      cx, cy = w // 2, h // 2
+      mw, mh = 54, 92
+      x0, y0 = cx - mw // 2, cy - mh // 2
+      painter.setPen(QPen(QColor("#4a4a4a"), 1.5))
+      painter.setBrush(QColor("#1e1e1e"))
+      painter.drawRoundedRect(x0, y0, mw, mh, 22, 26)
+      painter.setPen(Qt.PenStyle.NoPen)
+      if is_mmo:
+        painter.setBrush(c_side)
+        painter.drawRoundedRect(x0 + 4, y0 + 30, 8, 28, 3, 3)
+      painter.setBrush(c_scroll)
+      painter.drawRoundedRect(cx - 4, y0 + 14, 8, 18, 3, 3)
+      painter.setBrush(c_logo)
+      painter.drawEllipse(cx - 8, y0 + 54, 16, 16)
 
   def _paint_keyboard(self, painter: QPainter, w: int, h: int, st: dict, kb_buf):
-    rows, cols = 6, 22
-    pad_x, pad_y = 10, 14
-    board_w, board_h = w - pad_x * 2, h - pad_y * 2
+    rows, cols = (
+        self.main_app._get_keyboard_matrix_dims()
+        if hasattr(self.main_app, "_get_keyboard_matrix_dims")
+        else (6, 22)
+    )
+    rows = max(1, int(rows))
+    cols = max(1, int(cols))
 
-    painter.setPen(QPen(QColor("#3d3d3d"), 1))
-    painter.setBrush(QColor("#1a1a1a"))
-    painter.drawRoundedRect(pad_x - 3, pad_y - 3, board_w + 6, board_h + 6, 4, 4)
+    # Scale board width proportionally to layout class (Full-size, TKL, Compact)
+    if cols >= 20:
+      layout_scale = 1.00  # Full-size (e.g., Ornata V2, BlackWidow)
+    elif cols >= 16:
+      layout_scale = 0.86  # TKL / 75%
+    else:
+      layout_scale = 0.72  # 60% / Compact
+
+    max_board_w = w - 20
+    board_w = int(max_board_w * layout_scale)
+    board_h = min(h - 24, int(board_w * (rows / max(1, cols)) * 1.45))
+    pad_x = (w - board_w) // 2
+    pad_y = (h - board_h) // 2
 
     effect = st.get("effect", "Static (Custom Color)")
     c1 = self._qcolor(st.get("color", "#00ff00"))
     c2 = self._qcolor(st.get("color2", "#ff00ff"))
     c3 = self._qcolor(st.get("color3", "#ffffff"))
 
-    base_fill = QColor("#242424") if effect == "Custom Lighting" else c1
+    # Soft ambient glow behind the keyboard chassis
+    glow_col = QColor(c1)
+    glow_col.setAlpha(45)
+    painter.save()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(glow_col)
+    painter.drawRoundedRect(pad_x - 6, pad_y - 6, board_w + 12, board_h + 12, 8, 8)
+    painter.restore()
+
+    # Aluminum/matte chassis frame
+    painter.setPen(QPen(QColor("#3d4248"), 1.5))
+    painter.setBrush(QColor("#1a1c1f"))
+    painter.drawRoundedRect(pad_x - 4, pad_y - 4, board_w + 8, board_h + 8, 5, 5)
+
+    base_fill = QColor("#24272b") if effect == "Custom Lighting" else c1
     cell_colors = [[base_fill for _ in range(cols)] for _ in range(rows)]
 
     if (effect == "Custom Lighting" or (isinstance(kb_buf, dict) and kb_buf)) and isinstance(kb_buf, dict):
@@ -2869,50 +2956,75 @@ class DeviceSchemePreviewCanvas(QWidget):
             int(pad_y + r * ch + 1),
             max(2, int(cw - 2)),
             max(2, int(ch - 2)),
-            1,
-            1,
+            1.5,
+            1.5,
         )
 
   def _paint_mousepad(self, painter: QPainter, w: int, h: int, st: dict):
-    pad_x, pad_y = 14, 14
-    pw, ph = w - pad_x * 2, h - pad_y * 2
-
-    painter.setPen(QPen(QColor("#333333"), 1))
-    painter.setBrush(QColor("#181818"))
-    painter.drawRoundedRect(pad_x, pad_y, pw, ph, 6, 6)
-
     c1 = self._qcolor(st.get("color", "#00dcff"))
     c2 = self._qcolor(st.get("color2", "#ffdc00"))
     effect = st.get("effect", "Chase")
     chasers = int(st.get("chasers", 2) or 2)
 
-    # Draw 19 edge LEDs around Left -> Bottom -> Right (Firefly V2 U-strip)
-    num_leds = 19
-    coords = []
-    for i in range(num_leds):
-      t = i / (num_leds - 1)
-      if t < 0.32:
-        u = t / 0.32
-        coords.append((pad_x + 3, pad_y + 6 + u * (ph - 12)))
-      elif t < 0.68:
-        u = (t - 0.32) / 0.36
-        coords.append((pad_x + 6 + u * (pw - 12), pad_y + ph - 4))
-      else:
-        u = (t - 0.68) / 0.32
-        coords.append((pad_x + pw - 4, pad_y + ph - 6 - u * (ph - 12)))
+    # Pick primary tint and optional secondary tint for two-color effects
+    use_two_tone = (
+        effect in ("Cardinal Bloom", "Bounce")
+        or (effect == "Chase" and chasers > 1)
+    )
+    edge_col = c1
+    logo_col = c2 if use_two_tone else c1
 
-    painter.setPen(Qt.PenStyle.NoPen)
-    for idx, (lx, ly) in enumerate(coords):
-      if effect == "Static (Custom Color)":
-        col = c1
-      elif effect == "Cardinal Bloom":
-        col = c1 if idx % 4 in (0, 1) else c2
-      elif effect == "Bounce":
-        col = c1 if idx < num_leds // 2 else c2
-      else:
-        col = c2 if (chasers > 1 and (idx // 4) % 2 == 1) else c1
-      painter.setBrush(col)
-      painter.drawEllipse(int(lx - 3), int(ly - 3), 6, 6)
+    svg_path = get_asset_path("mousemat.svg")
+    svg_template = getattr(self, "_mousemat_svg_template", None)
+    if svg_template is None and os.path.exists(svg_path):
+      try:
+        with open(svg_path, "r", encoding="utf-8") as f:
+          svg_template = f.read()
+        self._mousemat_svg_template = svg_template
+      except OSError:
+        svg_template = ""
+        self._mousemat_svg_template = ""
+
+    renderer = None
+    if svg_template:
+      tinted = svg_template.replace("#00ff66", edge_col.name())
+      renderer = QSvgRenderer(QByteArray(tinted.encode("utf-8")))
+
+    max_w = w - 16
+    max_h = h - 12
+    scale = min(max_w / 360.0, max_h / 220.0)
+    draw_w = int(360.0 * scale)
+    draw_h = int(220.0 * scale)
+    ox = (w - draw_w) // 2
+    oy = (h - draw_h) // 2
+
+    if renderer is not None and renderer.isValid():
+      # Soft ambient glow behind the mat (blends c1 and c2 when two-tone)
+      painter.save()
+      painter.setPen(Qt.PenStyle.NoPen)
+      glow = QColor(logo_col if use_two_tone else edge_col)
+      glow.setAlpha(65)
+      painter.setBrush(glow)
+      painter.drawRoundedRect(ox - 4, oy + 4, draw_w + 8, draw_h - 8, 16, 16)
+      painter.restore()
+
+      pixmap = QPixmap(draw_w, draw_h)
+      pixmap.fill(Qt.GlobalColor.transparent)
+      pm_painter = QPainter(pixmap)
+      pm_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+      renderer.render(pm_painter, QRectF(0, 0, draw_w, draw_h))
+      pm_painter.end()
+      painter.drawPixmap(ox, oy, pixmap)
+    else:
+      logger.warning(
+          "Mousemat SVG fallback used: path=%s exists=%s valid=%s",
+          svg_path,
+          os.path.exists(svg_path),
+          renderer.isValid() if renderer else False,
+      )
+      painter.setPen(QPen(edge_col, 2))
+      painter.setBrush(QColor("#181a1c"))
+      painter.drawRoundedRect(ox + 8, oy + 12, draw_w - 16, draw_h - 24, 10, 10)
 
   def _paint_govee(self, painter: QPainter, w: int, h: int):
     g_col = (
@@ -2924,23 +3036,70 @@ class DeviceSchemePreviewCanvas(QWidget):
     count = max(1, min(4, len(devices)))
     spacing = w // (count + 1)
 
+    svg_path = get_asset_path("govee_h6008.svg")
+    svg_template = getattr(self, "_govee_svg_template", None)
+    if svg_template is None and os.path.exists(svg_path):
+      try:
+        with open(svg_path, "r", encoding="utf-8") as f:
+          svg_template = f.read()
+        self._govee_svg_template = svg_template
+      except OSError:
+        svg_template = ""
+        self._govee_svg_template = ""
+
+    renderer = None
+    if svg_template:
+      tinted = svg_template.replace("#00ff66", g_col.name())
+      renderer = QSvgRenderer(QByteArray(tinted.encode("utf-8")))
+
+    pixmap = None
+    bulb_h = min(h - 14, 78)
+    bulb_w = bulb_h * (200.0 / 320.0)  # match 200x320 viewBox aspect ratio
+
+    if renderer is not None and renderer.isValid():
+      pixmap = QPixmap(int(bulb_w), int(bulb_h))
+      pixmap.fill(Qt.GlobalColor.transparent)
+      pm_painter = QPainter(pixmap)
+      pm_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+      renderer.render(pm_painter, QRectF(0, 0, bulb_w, bulb_h))
+      pm_painter.end()
+    else:
+      logger.warning(
+          "Govee SVG fallback used: path=%s exists=%s valid=%s",
+          svg_path,
+          os.path.exists(svg_path),
+          renderer.isValid() if renderer else False,
+      )
+
     for i in range(count):
       cx = spacing * (i + 1)
       cy = h // 2 - 4
-      # Soft ambient halo
-      halo = QColor(g_col)
-      halo.setAlpha(65)
+
+      # Soft radial glow centered on the bulb dome
+      glow_cy = (h - bulb_h) / 2.0 + bulb_h * 0.28
+      glow_r = bulb_w * 0.65
+
+      grad = QRadialGradient(cx, glow_cy, glow_r)
+      c_center = QColor(g_col)
+      c_center.setAlpha(110)
+      c_edge = QColor(g_col)
+      c_edge.setAlpha(0)
+      grad.setColorAt(0.0, c_center)
+      grad.setColorAt(1.0, c_edge)
+
+      painter.save()
       painter.setPen(Qt.PenStyle.NoPen)
-      painter.setBrush(halo)
-      painter.drawEllipse(cx - 22, cy - 22, 44, 44)
+      painter.setBrush(grad)
+      painter.drawEllipse(QPointF(cx, glow_cy), glow_r, glow_r)
+      painter.restore()
 
-      # Bulb dome
-      painter.setBrush(g_col)
-      painter.drawEllipse(cx - 11, cy - 12, 22, 22)
-
-      # Screw base
-      painter.setBrush(QColor("#666666"))
-      painter.drawRoundedRect(cx - 6, cy + 9, 12, 8, 2, 2)
+      if pixmap is not None:
+        painter.drawPixmap(int(cx - bulb_w / 2.0), int((h - bulb_h) / 2.0), pixmap)
+      else:
+        painter.setBrush(g_col)
+        painter.drawEllipse(cx - 11, cy - 12, 22, 22)
+        painter.setBrush(QColor("#666666"))
+        painter.drawRoundedRect(cx - 6, cy + 9, 12, 8, 2, 2)
 
 
 class LightingEditorDialog(QDialog):
@@ -3161,6 +3320,153 @@ class NagaSynapseApp(QWidget):
     self.change_profile(0)
     self._defer_initial_rgb = False
     QTimer.singleShot(800, self.apply_startup_lighting_buffers)
+    self._setup_dbus_wake_hook()
+    self._setup_screensaver_hook()
+    self._screensaver_was_active = False
+    self._idle_proxy = None
+    self.screensaver_poll_timer = QTimer(self)
+    self.screensaver_poll_timer.timeout.connect(self._check_screensaver_state)
+    self._idle_threshold_ms = self._get_idle_threshold_ms()
+    self.screensaver_poll_timer.start(1000)
+    logger.info("IdleMonitor poll timer started (1000 ms).")
+
+  def _setup_dbus_wake_hook(self) -> None:
+    """Listens for systemd-logind PrepareForSleep(false) to restore RGB & remaps on wake."""
+    self._wake_signal_match = None
+    if not HAS_DBUS or DBusGMainLoop is None:
+      return
+    try:
+      bus = dbus.SystemBus()
+      self._wake_signal_match = bus.add_signal_receiver(
+          self._on_prepare_for_sleep,
+          signal_name="PrepareForSleep",
+          dbus_interface="org.freedesktop.login1.Manager",
+          bus_name="org.freedesktop.login1",
+          path="/org/freedesktop/login1",
+      )
+      logger.info("D-Bus PrepareForSleep wake hook registered.")
+    except Exception as err:
+      logger.warning("Could not register D-Bus wake hook: %s", err)
+
+  def _on_prepare_for_sleep(self, sleeping: bool) -> None:
+    if sleeping:
+      return
+    logger.info("System resume detected; scheduling peripheral & RGB restore.")
+    # Give USB/OpenRazer a moment to re-enumerate after suspend
+    QTimer.singleShot(1500, self._handle_system_wake)
+
+  def _handle_system_wake(self) -> None:
+    if self.shutdown_event.is_set():
+      return
+    if hasattr(self, "hwdb_remapper"):
+      self.hwdb_remapper._last_written_content = None
+      self.hwdb_remapper.apply_bindings(self.get_active_bindings())
+      self._update_remap_mode_badge()
+    self.apply_startup_lighting_buffers()
+
+  def _setup_screensaver_hook(self) -> None:
+    try:
+      res = subprocess.run(
+          ["cinnamon-screensaver-command", "-q"],
+          capture_output=True,
+          text=True,
+          timeout=0.5,
+      )
+      is_active = "is active" in res.stdout.lower()
+      prev = getattr(self, "_screensaver_was_active", False)
+      if is_active != prev:
+        self._screensaver_was_active = is_active
+        self._on_screensaver_active_changed(is_active)
+    except Exception:
+      pass
+    self._ss_signal_match = None
+    if not HAS_DBUS or DBusGMainLoop is None:
+      return
+    try:
+      session_bus = dbus.SessionBus()
+      self._ss_signal_match = session_bus.add_signal_receiver(
+          self._on_screensaver_active_changed,
+          signal_name="ActiveChanged",
+          dbus_interface="org.cinnamon.ScreenSaver",
+          path="/org/cinnamon/ScreenSaver",
+      )
+      logger.info("Cinnamon ScreenSaver D-Bus hook registered.")
+    except Exception as err:
+      logger.warning("Could not register ScreenSaver hook: %s", err)
+
+  def _get_idle_threshold_ms(self, fallback_ms: int = 600_000) -> int:
+    try:
+      res = subprocess.run(
+          ["gsettings", "get", "org.cinnamon.desktop.session", "idle-delay"],
+          capture_output=True,
+          text=True,
+          timeout=1.0,
+      )
+      # Output looks like: "uint32 300"
+      val_str = res.stdout.strip().split()[-1]
+      seconds = int(val_str)
+      if seconds > 0:
+        return seconds * 1000
+    except Exception as err:
+      logger.warning("Could not read Cinnamon idle-delay: %s", err)
+    return fallback_ms
+
+  def _check_screensaver_state(self) -> None:
+    try:
+      if getattr(self, "_idle_proxy", None) is None:
+        bus = dbus.SessionBus()
+        obj = bus.get_object(
+            "org.cinnamon.Muffin.IdleMonitor",
+            "/org/cinnamon/Muffin/IdleMonitor/Core",
+        )
+        self._idle_proxy = dbus.Interface(obj, "org.cinnamon.Muffin.IdleMonitor")
+
+      idle_ms = int(self._idle_proxy.GetIdletime())
+      threshold_ms = 600_000
+      is_idle = idle_ms >= threshold_ms
+      prev = getattr(self, "_screensaver_was_active", False)
+      if is_idle != prev:
+        self._screensaver_was_active = is_idle
+        self._on_screensaver_active_changed(is_idle)
+    except Exception as err:
+      logger.warning("IdleMonitor poll error: %s", err)
+      self._idle_proxy = None
+    
+  def _on_screensaver_active_changed(self, active: bool) -> None:
+    if active:
+      logger.info("Screensaver active; pausing RGB animations.")
+      if hasattr(self, "master_breathe_timer") and self.master_breathe_timer.isActive():
+        self.master_breathe_timer.stop()
+      # Optional: turn off the Firefly V2 strip while the screen is locked
+      if hasattr(self.razer, "set_mousemat_leds") and self.razer.has("mousemat"):
+        self.razer.set_mousemat_leds([(0, 0, 0)] * self._get_mousemat_led_count())
+    else:
+      logger.info("Screensaver dismissed; restoring RGB & animations.")
+      QTimer.singleShot(500, self._resume_after_screensaver)
+
+  def _resume_after_screensaver(self) -> None:
+    if self.shutdown_event.is_set():
+      return
+
+    # 1. Restart the Firefly V2 timer immediately so animations never wait on the mouse
+    if hasattr(self, "master_breathe_timer"):
+      self.master_breathe_timer.stop()
+      self.master_breathe_timer.start(40)
+
+    # 2. Restore device buffers off the main Qt thread so a 10s OpenRGB timeout can't freeze the UI
+    if getattr(self, "_resume_buffers_inflight", False):
+      return
+    self._resume_buffers_inflight = True
+
+    def _restore() -> None:
+      try:
+        self.apply_startup_lighting_buffers()
+      except Exception as err:
+        logger.warning("Startup buffer restore failed on wake: %s", err)
+      finally:
+        self._resume_buffers_inflight = False
+
+    threading.Thread(target=_restore, daemon=True).start()
 
   def _get_keyboard_matrix_dims(self) -> tuple[int, int]:
     """Queries detected keyboard matrix dimensions from RazerBackend with fallback."""
@@ -3232,6 +3538,16 @@ class NagaSynapseApp(QWidget):
     if hasattr(self.razer, "stop_rgb_server"):
       self.razer.stop_rgb_server()
     event.accept()
+    if getattr(self, "_wake_signal_match", None) is not None:
+      try:
+        self._wake_signal_match.remove()
+      except Exception:
+        pass
+    if getattr(self, "_ss_signal_match", None) is not None:
+      try:
+        self._ss_signal_match.remove()
+      except Exception:
+        pass
 
   def detect_mmo_mouse(self):
     if self.razer.is_mmo_mouse():

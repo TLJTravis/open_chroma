@@ -10,6 +10,7 @@ Built for both **X11** (Linux Mint / Cinnamon, XFCE, KDE) and **Wayland** (Ubunt
 
 ## ✨ Key Features
 
+- **Dynamic Custom SVG Previews:** Original, lightweight vector previews for MMO/standard gaming mice, mousemats, and Govee smart bulbs with live color tinting and radial glow effects—plus an auto-scaling keyboard layout that adapts automatically to full-size, TKL, and compact boards.
 * **Unified Multi-Device & Room Control:** Manage your Razer **Mouse**, **Keyboard**, **MouseMat**, and **Govee LAN Smart Lights** from one clean, tabbed window with live device rescanning.
 * **Govee LAN Ambient Lighting Sync:** Discover local Govee bulbs and light strips over UDP LAN Control (no cloud account or API key required), assign custom nicknames via right-click, adjust room brightness, and automatically mirror your active Razer profile color across your room.
 * **Custom Chroma RGB Lighting & Animations:**

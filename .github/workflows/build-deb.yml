@@ -19,12 +19,13 @@ jobs:
             python3-full \
             python3-pip \
             python3-pyqt6 \
+            python3-pyqt6.qtsvg \
             python3-evdev \
             python3-xlib \
             python3-dbus \
             libdbus-1-dev \
             pkg-config \
-            build-essential \
+            build-essential
 
       - name: Build Standalone Executable
         run: |
@@ -41,7 +42,15 @@ jobs:
                    "${PKG_DIR}/usr/share/openchroma/scripts" \
                    "${PKG_DIR}/usr/share/applications"
 
-          cp dist/openchroma "${PKG_DIR}/usr/bin/openchroma"
+          # Copy Python source files to /usr/share/openchroma/
+          cp openchroma razer_backend.py "${PKG_DIR}/usr/share/openchroma/"
+          chmod 755 "${PKG_DIR}/usr/share/openchroma/openchroma"
+
+          # Create lightweight wrapper script at /usr/bin/openchroma
+          cat <<'EOF' > "${PKG_DIR}/usr/bin/openchroma"
+          #!/bin/sh
+          exec python3 /usr/share/openchroma/openchroma "$@"
+          EOF
           chmod 755 "${PKG_DIR}/usr/bin/openchroma"
 
           cp -r assets/* "${PKG_DIR}/usr/share/openchroma/assets/" || true
@@ -53,7 +62,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: openrazer-meta, python3-pyqt6, python3-evdev, python3-dbus, python3-xlib, xdotool
+          Depends: openrazer-meta, python3-pyqt6, python3-evdev, python3-dbus, python3-xlib, python3-pyqt6.qtsvg, xdotool
           Maintainer: TJ Travis <tljtravis@gmail.com>
           Description: OpenChroma Controls - Linux RGB lighting and peripheral manager for Razer and Govee LAN devices.
           EOF

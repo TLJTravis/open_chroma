@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 260" width="220" height="260">
+  <defs>
+    <linearGradient id="shell" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#222528" />
+      <stop offset="50%" stop-color="#353a3f" />
+      <stop offset="100%" stop-color="#1d2023" />
+    </linearGradient>
+    <linearGradient id="rest" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#262a2e" />
+      <stop offset="100%" stop-color="#181b1e" />
+    </linearGradient>
+  </defs>
+
+  
+  <path d="M 156 68 C 176 74, 184 90, 180 116 C 176 144, 166 176, 152 200 L 146 80 Z" fill="url(#rest)" stroke="#3e444a" stroke-width="1.2" />
+
+  
+  <path d="M 110 18
+           C 138 18, 160 32, 162 66
+           C 164 114, 164 166, 150 206
+           C 142 230, 128 242, 110 242
+           C 92 242, 74 230, 62 206
+           C 48 176, 48 118, 54 68
+           C 58 34, 82 18, 110 18 Z" fill="url(#shell)" stroke="#4a5058" stroke-width="1.5" />
+
+  
+  <path d="M 110 18 L 110 132" stroke="#111315" stroke-width="2.5" />
+  <path d="M 68 32 C 66 72, 66 104, 69 130" fill="none" stroke="#14171a" stroke-width="1.4" />
+  <path d="M 152 32 C 154 72, 154 104, 151 130" fill="none" stroke="#14171a" stroke-width="1.4" />
+
+  
+  <rect x="99" y="42" width="22" height="44" rx="9" fill="#101214" stroke="#30353a" stroke-width="1" />
+  <rect x="103" y="46" width="14" height="36" rx="6" fill="#00ff01" opacity="0.92" />
+  <g stroke="#101214" stroke-width="1.2" opacity="0.45">
+    <line x1="104" y1="53" x2="116" y2="53" />
+    <line x1="104" y1="60" x2="116" y2="60" />
+    <line x1="104" y1="67" x2="116" y2="67" />
+    <line x1="104" y1="74" x2="116" y2="74" />
+  </g>
+
+  
+  <rect x="104" y="94" width="12" height="14" rx="3" fill="#2c3136" stroke="#14171a" stroke-width="1.2" />
+  <rect x="104" y="111" width="12" height="14" rx="3" fill="#2c3136" stroke="#14171a" stroke-width="1.2" />
+
+  
+  <g transform="translate(110, 192)" fill="none" stroke="#00ff02" stroke-width="1.8">
+    <circle cx="0" cy="4" r="16" opacity="0.7" />
+    <path d="M 0 -22 L 8 -2 L 0 6 L -8 -2 Z" fill="#00ff02" stroke="none" />
+    <path d="M -22 18 C -10 10, -4 6, -2 2 L -10 -1 L -20 14 Z" fill="#00ff02" stroke="none" />
+    <path d="M 22 14 C 12 10, 6 6, 2 2 L 10 -1 L 20 12 Z" fill="#00ff02" stroke="none" />
+  </g>
+</svg>
