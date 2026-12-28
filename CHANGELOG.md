@@ -9,10 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
 
+## [1.3.3] - 2026-12-28
 
-### Planned
-- Clean process signal handling (`SIGINT`/`SIGTERM`).
+### Added
+- **Graceful Process Signal Handling (`SIGINT`/`SIGTERM`):** Added `signal` handlers and a 250 ms `QTimer` keep-alive in the application entrypoint (`openchroma`) so `Ctrl+C`, `kill`, and system shutdowns cleanly trigger `ex.close()` / `closeEvent` before exiting.
+
+### Changed
+- **Roadmap Cleanup (`ROADMAP.md`):** Separated forward-looking plans from release history, adding upcoming items for 4-button side-panel mouse support and monitor-edge pixel-reactive Govee LAN lighting.
+
+### Fixed
+- **Keyboard Editor Hex Input Crash (`KeyboardEditorDialog.apply_hex_color`):** Added the missing `apply_hex_color()` method (and kept `hex_input` synced in `on_color_picked()`) to resolve the `AttributeError` preventing the full keyboard lighting editor from opening.
+
 ---
 
 ## [1.3.2] - 2026-12-24

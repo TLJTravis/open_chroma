@@ -22,7 +22,7 @@ Built for both **X11** (Linux Mint / Cinnamon, XFCE, KDE) and **Wayland** (Ubunt
 * **Hybrid Driver-Level Side-Button Remapping:** Rebind extra MMO thumb buttons (supporting Naga Trinity, Naga V2 HyperSpeed/Pro, Naga Pro, Naga X, Left-Handed, and Hex V2) to single keys at 0 ms via kernel `udev` `hwdb`, or multi-key chords (such as `Ctrl+Shift+1`) via an on-demand `evdev`/`uinput` chord engine.
 * **Per-Profile DPI Staging & Non-Intrusive OSD:** Configure custom DPI stages with snap-to-preset sliders and a clean, non-focus-stealing on-screen display (OSD) notification when switching stages or profiles.
 * **Smart Game RGB Handoff:** Automatically pauses background RGB daemons after a game finishes loading (~9 seconds), preventing software conflicts while keeping your lighting intact.
-* **System Tray & Autostart Integration:** Minimize to the system tray for one-click profile switching, profile renaming, and seamless desktop startup via XDG autostart.
+* **System Tray, Autostart & Graceful Shutdown:** Minimize to the system tray for one-click profile switching, profile renaming, seamless desktop startup via XDG autostart, and clean `SIGINT`/`SIGTERM` shutdown handling on exit or restart.
 
 ---
 
@@ -85,7 +85,7 @@ sudo gpasswd -a $USER plugdev
 
 #### 3. Clone & Launch
 ```bash
-git clone [https://github.com/TLJTravis/open_chroma.git](https://github.com/TLJTravis/open_chroma.git)
+git clone https://github.com/TLJTravis/open_chroma.git
 cd open_chroma
 python3 openchroma
 ```

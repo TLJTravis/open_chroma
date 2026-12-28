@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # OPENCHROMA - UNIVERSAL PERIPHERAL CONTROL UTILITY FOR LINUX (UNIVERSAL)
-# Version: 1.3.2
+# Version: 1.3.3
 # Author: TLJTravis
 # Description: Per-profile key remapping (hybrid kernel udev hwdb + on-demand
 #              evdev/uinput chord engine), automated window switching, and
@@ -35,6 +35,7 @@ import math
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import shutil
 import subprocess
@@ -125,7 +126,7 @@ from razer_backend import (
 # [02] LOGGING, CONFIGURATION & HARDWARE CONSTANTS
 # ==============================================================================
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -2127,6 +2128,25 @@ class KeyboardEditorDialog(QDialog):
     self.color_indicator.setStyleSheet(
         f"background-color: {col.name()}; border: none; border-radius: 3px;"
     )
+    if hasattr(self, "hex_input"):
+      self.hex_input.blockSignals(True)
+      self.hex_input.setText(col.name())
+      self.hex_input.blockSignals(False)
+
+  def apply_hex_color(self):
+    text = self.hex_input.text().strip()
+    if text and not text.startswith("#"):
+      text = "#" + text
+    col = QColor(text)
+    if col.isValid():
+      self.on_color_picked(col)
+      self.hex_input.setText(col.name())
+    else:
+      QMessageBox.warning(
+          self,
+          "Invalid Hex",
+          f"Could not parse '{text}' as a valid hex color code.",
+      )
 
   def paint_zone_group(self, zone_type):
     target_set = KEYBOARD_ZONE_GROUPS.get(zone_type, frozenset())
@@ -7284,7 +7304,7 @@ X-GNOME-Autostart-enabled=true
       logger.error(f"Animation frame error: {e}")
 
 # ==============================================================================
-# [08] APPLICATION ENTRYPOINT
+# [08] APPLICATION ENTRYPOINT / EXITPOINT
 # ==============================================================================
 
 if __name__ == "__main__":
@@ -7308,4 +7328,18 @@ if __name__ == "__main__":
 
   ex = NagaSynapseApp()
   ex.show()
+
+  # Cleanly trigger Qt shutdown (and closeEvent) on SIGINT / SIGTERM
+  def _handle_signal(signum, frame):
+    ex.close()
+    app.quit()
+
+  signal.signal(signal.SIGINT, _handle_signal)
+  signal.signal(signal.SIGTERM, _handle_signal)
+
+  # Keep the Python interpreter waking up briefly so Qt doesn't block signals
+  sig_timer = QTimer()
+  sig_timer.start(250)
+  sig_timer.timeout.connect(lambda: None)
+
   sys.exit(app.exec())
